@@ -40,11 +40,27 @@ type ruleSet struct {
 }
 
 type Matcher struct {
+	fullTunnel  bool
 	strategy    string
 	order       []Action
 	sets        map[Action]ruleSet
 	overrides   map[Action]ruleSet
 	defaultRule Action
+}
+
+func NewFullTunnelMatcher() *Matcher {
+	return &Matcher{
+		fullTunnel:  true,
+		strategy:    "AsIs",
+		order:       []Action{ActionBlock, ActionProxy, ActionDirect},
+		sets:        make(map[Action]ruleSet),
+		overrides:   make(map[Action]ruleSet),
+		defaultRule: ActionProxy,
+	}
+}
+
+func (matcher *Matcher) IsFullTunnel() bool {
+	return matcher != nil && matcher.fullTunnel
 }
 
 func CompileMatcher(profile *Profile, geoSiteBytes, geoIPBytes []byte) (*Matcher, error) {
@@ -123,6 +139,9 @@ func CompileMatcherWithOverrides(profile *Profile, geoSiteBytes, geoIPBytes []by
 }
 
 func (matcher *Matcher) Domain(domain string) Action {
+	if matcher.fullTunnel {
+		return ActionProxy
+	}
 	if action, ok := matcher.MatchDomain(domain); ok {
 		return action
 	}
@@ -130,6 +149,9 @@ func (matcher *Matcher) Domain(domain string) Action {
 }
 
 func (matcher *Matcher) MatchDomain(domain string) (Action, bool) {
+	if matcher.fullTunnel {
+		return ActionProxy, true
+	}
 	domain = normalizeDomain(domain)
 	for _, action := range matcher.order {
 		for _, rule := range matcher.overrides[action].domains {
@@ -149,6 +171,9 @@ func (matcher *Matcher) MatchDomain(domain string) (Action, bool) {
 }
 
 func (matcher *Matcher) IP(address netip.Addr) Action {
+	if matcher.fullTunnel {
+		return ActionProxy
+	}
 	if action, ok := matcher.MatchIP(address); ok {
 		return action
 	}
@@ -156,6 +181,9 @@ func (matcher *Matcher) IP(address netip.Addr) Action {
 }
 
 func (matcher *Matcher) MatchIP(address netip.Addr) (Action, bool) {
+	if matcher.fullTunnel {
+		return ActionProxy, true
+	}
 	address = address.Unmap()
 	if action, ok := matcher.matchIPSets(address, matcher.overrides); ok {
 		return action, true
@@ -184,6 +212,9 @@ func (matcher *Matcher) matchIPSets(address netip.Addr, sets map[Action]ruleSet)
 }
 
 func (matcher *Matcher) Decide(domain string, address netip.Addr) Action {
+	if matcher.fullTunnel {
+		return ActionProxy
+	}
 	domain = normalizeDomain(domain)
 	address = address.Unmap()
 	if action, ok := matcher.decideSets(domain, address, matcher.overrides); ok {
@@ -199,6 +230,9 @@ func (matcher *Matcher) Decide(domain string, address netip.Addr) Action {
 // domain decision is authoritative and must not be changed merely because a
 // resolved address also belongs to a different IP category.
 func (matcher *Matcher) Route(domain string, address netip.Addr) Action {
+	if matcher.fullTunnel {
+		return ActionProxy
+	}
 	if strings.TrimSpace(domain) == "" {
 		return matcher.IP(address)
 	}
@@ -214,6 +248,9 @@ func (matcher *Matcher) Route(domain string, address netip.Addr) Action {
 }
 
 func (matcher *Matcher) Trace(domain string, address netip.Addr) string {
+	if matcher.fullTunnel {
+		return "full-tunnel proxy"
+	}
 	domain = normalizeDomain(domain)
 	if address.IsValid() {
 		address = address.Unmap()

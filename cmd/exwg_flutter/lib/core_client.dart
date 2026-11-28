@@ -13,6 +13,7 @@ abstract class ExWGBackend {
   Future<UiState> deleteProfile(String id);
   Future<UiState> importProfiles(List<String> paths);
   Future<UiState> toggleConnection();
+  Future<UiState> setFullTunnel(bool enabled);
   Future<RoutingDetails> routingDetails();
   Future<RoutingDetails> saveRouting(String source, String overrides);
   Future<RoutingDetails> refreshRouting({bool reset = false});
@@ -156,6 +157,10 @@ class CoreProcessClient implements ExWGBackend {
       UiState.fromJson(_map(await _call('toggleConnection')));
 
   @override
+  Future<UiState> setFullTunnel(bool enabled) async =>
+      UiState.fromJson(_map(await _call('setFullTunnel', {'enabled': enabled})));
+
+  @override
   Future<RoutingDetails> routingDetails() async =>
       RoutingDetails.fromJson(_map(await _call('routingDetails')));
 
@@ -241,6 +246,7 @@ class PreviewBackend implements ExWGBackend {
   bool diagnosticsEnabled = false;
   UpdateInfo? previewUpdate;
   bool updateInstalled = false;
+  final List<bool> fullTunnelChanges = [];
   var _state = const UiState(
     profiles: [
       UiProfile(
@@ -273,7 +279,12 @@ class PreviewBackend implements ExWGBackend {
     return value;
   }
 
-  UiState _copy({String? selected, bool? connected, String? status}) => UiState(
+  UiState _copy({
+    String? selected,
+    bool? connected,
+    String? status,
+    bool? fullTunnel,
+  }) => UiState(
     profiles: _state.profiles,
     selected: selected ?? _state.selected,
     connected: connected ?? _state.connected,
@@ -284,6 +295,7 @@ class PreviewBackend implements ExWGBackend {
     txBytes: connected == false ? 0 : _state.txBytes,
     downloadBps: connected == false ? 0 : _state.downloadBps,
     uploadBps: connected == false ? 0 : _state.uploadBps,
+    fullTunnel: fullTunnel ?? _state.fullTunnel,
     updateAvailable: _state.updateAvailable,
     latestVersion: _state.latestVersion,
   );
@@ -325,8 +337,15 @@ class PreviewBackend implements ExWGBackend {
   }
 
   @override
+  Future<UiState> setFullTunnel(bool enabled) async {
+    fullTunnelChanges.add(enabled);
+    _state = _copy(fullTunnel: enabled);
+    return _later(_state);
+  }
+
+  @override
   Future<RoutingDetails> routingDetails() => _later(
-    const RoutingDetails(
+    RoutingDetails(
       source: 'https://routing.help/',
       overrides: 'proxy geosite:apple\ndirect domain:gov.ru',
       summary: 'Проверенный набор применён · обновляется при запуске',
@@ -352,7 +371,7 @@ class PreviewBackend implements ExWGBackend {
       geoSiteBytes: 67824,
       geoIPURL: 'https://cdn.jsdelivr.net/geoip.dat',
       geoIPBytes: 428058,
-      directSites: [
+      directSites: const [
         'geosite:private',
         'geosite:category-ru',
         'geosite:whitelist',
@@ -366,29 +385,30 @@ class PreviewBackend implements ExWGBackend {
         'geosite:pinterest',
         'geosite:faceit',
       ],
-      directIP: ['geoip:private', 'geoip:direct'],
-      proxySites: [
+      directIP: const ['geoip:private', 'geoip:direct'],
+      proxySites: const [
         'geosite:google-play',
         'geosite:github',
         'geosite:twitch-ads',
         'geosite:youtube',
         'geosite:telegram',
       ],
-      proxyIP: [],
-      blockSites: [
+      proxyIP: const [],
+      blockSites: const [
         'geosite:win-spy',
         'geosite:torrent',
         'geosite:category-ads',
       ],
-      blockIP: [],
-      dnsHosts: {
+      blockIP: const [],
+      dnsHosts: const {
         'lkfl2.nalog.ru': '213.24.64.175',
         'lknpd.nalog.ru': '213.24.64.181',
       },
-      warnings: [
+      warnings: const [
         'Профиль предлагает чанковое обновление GeoSite/GeoIP. Windows скачивает полные DAT: правила применяются полностью, но обновление использует больше трафика.',
       ],
-      additionalFieldNames: [],
+      additionalFieldNames: const [],
+      fullTunnel: _state.fullTunnel,
     ),
   );
   @override
@@ -450,6 +470,7 @@ class PreviewBackend implements ExWGBackend {
       txBytes: _state.txBytes,
       downloadBps: _state.downloadBps,
       uploadBps: _state.uploadBps,
+      fullTunnel: _state.fullTunnel,
       updateAvailable: info.available,
       latestVersion: info.latestVersion,
     );

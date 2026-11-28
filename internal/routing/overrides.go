@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"strings"
 )
 
@@ -91,4 +92,57 @@ func ParseOverrides(input string) (Overrides, error) {
 		return Overrides{}, err
 	}
 	return result, nil
+}
+
+// FullTunnelOverrides parses user overrides while retaining only proxy DNS
+// settings (dns-proxy and dns-proxy-fallback). All Direct/Proxy/Block domain
+// and IP rules and dns-direct entries are discarded so Split rules never apply
+// in Full Tunnel mode.
+func FullTunnelOverrides(input string) (Overrides, error) {
+	result := Overrides{DNS: make(map[string][]string)}
+	if strings.TrimSpace(input) != "" {
+		parsed, err := ParseOverrides(input)
+		if err != nil {
+			return Overrides{}, err
+		}
+		if values := parsed.DNS["dns-proxy"]; len(values) > 0 {
+			result.DNS["dns-proxy"] = append([]string(nil), values...)
+		}
+		if values := parsed.DNS["dns-proxy-fallback"]; len(values) > 0 {
+			result.DNS["dns-proxy-fallback"] = append([]string(nil), values...)
+		}
+	}
+	if len(result.DNS["dns-proxy-fallback"]) == 0 {
+		primaryIsCloudflare := false
+		if primaries := result.DNS["dns-proxy"]; len(primaries) > 0 {
+			primaryIsCloudflare = endpointTargetsIP(primaries[len(primaries)-1], "1.1.1.1")
+		}
+		if !primaryIsCloudflare {
+			result.DNS["dns-proxy-fallback"] = []string{"https://cloudflare-dns.com/dns-query 1.1.1.1"}
+		}
+	}
+	return result, nil
+}
+
+func endpointTargetsIP(raw, targetIP string) bool {
+	parts := strings.Fields(strings.TrimSpace(raw))
+	if len(parts) == 0 {
+		return false
+	}
+	if len(parts) >= 2 && strings.TrimSpace(parts[1]) == targetIP {
+		return true
+	}
+	rawURL := parts[0]
+	if !strings.Contains(rawURL, "://") {
+		rawURL = "udp://" + rawURL
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := parsed.Hostname()
+	if host == targetIP {
+		return true
+	}
+	return defaultBootstrapIP(host) == targetIP
 }

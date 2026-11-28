@@ -52,6 +52,10 @@ func Run(ctx context.Context, configText string) (report Report) {
 }
 
 func RunWithRouting(ctx context.Context, configText, routingSource, routingProfileID, routingOverrides string) (report Report) {
+	return RunWithRoutingMode(ctx, configText, routingSource, routingProfileID, routingOverrides, false)
+}
+
+func RunWithRoutingMode(ctx context.Context, configText, routingSource, routingProfileID, routingOverrides string, fullTunnel bool) (report Report) {
 	report = Report{CreatedAt: time.Now(), Overall: "Соединение не подтверждено"}
 	defer func() { report.Debug += "\n" + SystemSnapshot() }()
 	config, configErr := awg.Parse(configText)
@@ -72,7 +76,11 @@ func RunWithRouting(ctx context.Context, configText, routingSource, routingProfi
 	}
 	var routingProfile *routing.Profile
 	var routingMatcher *routing.Matcher
-	if routingProfileID != "" && routingSource != "" {
+	if fullTunnel {
+		report.add("Режим маршрутизации", LevelPass, "Полный туннель (TUN) — весь трафик и DNS через VPN (правила Direct/Block отключены)")
+		report.Debug += "Routing mode: Full Tunnel (TUN)\n"
+		routingMatcher = routing.NewFullTunnelMatcher()
+	} else if routingProfileID != "" && routingSource != "" {
 		cache, err := routing.NewCache(routingProfileID)
 		if err == nil {
 			var bundle *routing.Bundle
@@ -159,7 +167,18 @@ func RunWithRouting(ctx context.Context, configText, routingSource, routingProfi
 		report.add("Иностранный маршрут", LevelFail, fmt.Sprintf("ушёл через интерфейс %d вместо AWG %d", foreignRoute, adapter.Index))
 	}
 
-	if routingProfile != nil && routingMatcher != nil {
+	if fullTunnel {
+		if dnsErr == nil && len(dnsAddresses) > 0 {
+			domain := strings.TrimSuffix(probeDomain, ".")
+			index, routeErr := bestRoute(ctx, dnsAddresses[0].String())
+			level := LevelPass
+			if routeErr != nil || index != adapter.Index {
+				level = LevelFail
+			}
+			report.add("DNS/маршрут Proxy", level, fmt.Sprintf("domain=%s ip=%s expected=%s rule=%s interface=%d tunnelInterface=%d error=%v",
+				domain, dnsAddresses[0], routing.ActionProxy, routingMatcher.Trace(domain, dnsAddresses[0]), index, adapter.Index, routeErr))
+		}
+	} else if routingProfile != nil && routingMatcher != nil {
 		for _, item := range []struct {
 			name   string
 			action routing.Action

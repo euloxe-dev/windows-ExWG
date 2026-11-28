@@ -174,11 +174,11 @@ type dnsPending struct {
 }
 
 func (router *DNSRouter) Update(profile *Profile, matcher *Matcher, overrideValues ...Overrides) {
+	router.mu.Lock()
 	overrides := router.Overrides
 	if len(overrideValues) > 0 {
 		overrides = overrideValues[0]
 	}
-	router.mu.Lock()
 	router.Profile = profile
 	router.Matcher = matcher
 	router.Overrides = overrides
@@ -195,13 +195,17 @@ func (router *DNSRouter) Update(profile *Profile, matcher *Matcher, overrideValu
 // for Direct and Proxy routes and sends an initial packet through the tunnel so
 // AmneziaWG initiates its handshake immediately upon connect.
 func (router *DNSRouter) Warmup(ctx context.Context) {
-	profile, _, overrides := router.snapshotWithOverrides()
+	profile, matcher, overrides := router.snapshotWithOverrides()
 	if profile == nil {
 		return
 	}
 	router.ensureState()
+	actions := []Action{ActionDirect, ActionProxy}
+	if matcher != nil && matcher.IsFullTunnel() {
+		actions = []Action{ActionProxy}
+	}
 	var wg sync.WaitGroup
-	for _, action := range []Action{ActionDirect, ActionProxy} {
+	for _, action := range actions {
 		endpoints, err := dnsEndpoints(profile, overrides, action)
 		if err != nil || len(endpoints) == 0 {
 			continue
@@ -285,10 +289,18 @@ func (router *DNSRouter) resolve(ctx context.Context, request *dns.Msg) (*dns.Ms
 		return response, netip.Addr{}, nil
 	}
 	if request.Question[0].Qtype == dns.TypeAAAA {
-		if checker, ok := router.Routes.(IPv6RouteChecker); ok && !checker.SupportsIPv6(action) && (!checker.SupportsIPv6(ActionDirect) && !checker.SupportsIPv6(ActionProxy)) {
-			response := new(dns.Msg)
-			response.SetReply(request)
-			return response, netip.Addr{}, nil
+		if checker, ok := router.Routes.(IPv6RouteChecker); ok {
+			if matcher.IsFullTunnel() {
+				if !checker.SupportsIPv6(ActionProxy) {
+					response := new(dns.Msg)
+					response.SetReply(request)
+					return response, netip.Addr{}, nil
+				}
+			} else if !checker.SupportsIPv6(action) && (!checker.SupportsIPv6(ActionDirect) && !checker.SupportsIPv6(ActionProxy)) {
+				response := new(dns.Msg)
+				response.SetReply(request)
+				return response, netip.Addr{}, nil
+			}
 		}
 	}
 
@@ -316,6 +328,12 @@ func (router *DNSRouter) resolve(ctx context.Context, request *dns.Msg) (*dns.Ms
 				response.Authoritative = true
 				response.Answer = nil
 				return response, address.Unmap(), nil
+			}
+			if matcher.IsFullTunnel() {
+				unmapped := address.Unmap()
+				if !unmapped.IsGlobalUnicast() || unmapped.IsPrivate() {
+					continue
+				}
 			}
 			grouped[resolvedAction] = append(grouped[resolvedAction], address)
 		}
@@ -548,6 +566,12 @@ func (router *DNSRouter) revalidateCached(message *dns.Msg) {
 		for _, address := range addresses {
 			resolvedAction := matcher.Route(domain, address)
 			if resolvedAction != ActionBlock {
+				if matcher.IsFullTunnel() {
+					unmapped := address.Unmap()
+					if !unmapped.IsGlobalUnicast() || unmapped.IsPrivate() {
+						continue
+					}
+				}
 				grouped[resolvedAction] = append(grouped[resolvedAction], address)
 			}
 		}
@@ -613,6 +637,9 @@ func (router *DNSRouter) exchangeFallbacks(ctx context.Context, profile *Profile
 }
 
 func dnsEndpoints(profile *Profile, overrides Overrides, action Action) ([]dnsEndpoint, error) {
+	if profile == nil {
+		return nil, errors.New("профиль маршрутизации не задан")
+	}
 	dnsType, dnsDomain, dnsIP, legacy := profile.RemoteDNSType, profile.RemoteDNSDomain, profile.RemoteDNSIP, profile.RemoteDNS
 	if action == ActionDirect {
 		dnsType, dnsDomain, dnsIP, legacy = profile.DomesticDNSType, profile.DomesticDNSDomain, profile.DomesticDNSIP, profile.DomesticDNS
@@ -653,11 +680,16 @@ func dnsEndpoints(profile *Profile, overrides Overrides, action Action) ([]dnsEn
 		return nil, errors.New("DNS: максимум три резервных сервера на маршрут")
 	}
 	var result []dnsEndpoint
+	seenEndpoints := make(map[dnsEndpoint]bool, len(values))
 	for _, value := range values {
 		endpoint, err := parseDNSEndpoint(value)
 		if err != nil {
 			return nil, err
 		}
+		if seenEndpoints[endpoint] {
+			continue
+		}
+		seenEndpoints[endpoint] = true
 		result = append(result, endpoint)
 	}
 	return result, nil
@@ -740,8 +772,17 @@ func defaultBootstrapIP(host string) string {
 // an explicit route before the local DNS proxy starts, including user-defined
 // fallbacks. This prevents a Proxy resolver from escaping through Direct.
 func DNSBootstrapAddresses(profile *Profile, overrides Overrides) (map[Action][]netip.Addr, error) {
+	return DNSBootstrapAddressesForActions(profile, overrides, ActionDirect, ActionProxy)
+}
+
+// DNSBootstrapAddressesForActions returns bootstrap IP addresses only for the
+// specified actions (for example, ActionProxy alone in Full Tunnel mode).
+func DNSBootstrapAddressesForActions(profile *Profile, overrides Overrides, actions ...Action) (map[Action][]netip.Addr, error) {
 	result := make(map[Action][]netip.Addr)
-	for _, action := range []Action{ActionDirect, ActionProxy} {
+	for _, action := range actions {
+		if action != ActionDirect && action != ActionProxy {
+			continue
+		}
 		endpoints, err := dnsEndpoints(profile, overrides, action)
 		if err != nil {
 			return nil, err

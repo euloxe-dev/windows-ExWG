@@ -301,6 +301,15 @@ func dispatchRPC(app *ExWGApp, method string, raw json.RawMessage) (any, bool, e
 		}
 		details, err := app.RefreshRouting(params.Reset)
 		return details, false, err
+	case "setFullTunnel":
+		var params struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := decode(&params); err != nil {
+			return nil, false, err
+		}
+		state, err := app.SetFullTunnel(params.Enabled)
+		return state, false, err
 	case "diagnosticsPreview":
 		return app.DiagnosticsPreview(), false, nil
 	case "setDiagnosticsEnabled":

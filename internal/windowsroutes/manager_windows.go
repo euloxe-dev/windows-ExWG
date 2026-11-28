@@ -41,13 +41,14 @@ type Manager struct {
 	gateways gatewayInfo
 	alias    string
 
-	mu              sync.Mutex
-	leases          map[netip.Addr]lease
-	stop            chan struct{}
-	done            chan struct{}
-	changes         chan struct{}
-	callback        *winipcfg.InterfaceChangeCallback
-	onNetworkChange func()
+	mu               sync.Mutex
+	leases           map[netip.Addr]lease
+	stop             chan struct{}
+	done             chan struct{}
+	changes          chan struct{}
+	callback         *winipcfg.InterfaceChangeCallback
+	onNetworkChange  func()
+	removeRoutesFunc func(context.Context, netip.Addr, int) error
 }
 
 func New(ctx context.Context, tunnelAlias string) (*Manager, error) {
@@ -120,6 +121,47 @@ func (manager *Manager) PruneLeases(_ context.Context, keep map[routing.Action][
 		}
 	}
 	return nil
+}
+
+// PurgeRoutes immediately deletes every managed /32 and /128 host route in
+// manager.leases whose (address, action) is not present with the same action
+// in keep. Used on Split <-> Full Tunnel mode switches so Direct bypass routes
+// are dropped without waiting for the normal lease grace period.
+func (manager *Manager) PurgeRoutes(ctx context.Context, keep map[routing.Action][]netip.Addr) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	preserved := make(map[netip.Addr]routing.Action)
+	for action, addresses := range keep {
+		for _, addr := range addresses {
+			unmapped := addr.Unmap()
+			if unmapped.IsValid() {
+				preserved[unmapped] = action
+			}
+		}
+	}
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	removeFn := manager.removeRoutesFunc
+	if removeFn == nil {
+		removeFn = removeManagedRoutesExcept
+	}
+	removed := 0
+	var joined error
+	for address, current := range manager.leases {
+		if keepAction, ok := preserved[address]; ok && keepAction == current.action {
+			continue
+		}
+		if err := removeFn(ctx, address, 0); err != nil {
+			joined = errors.Join(joined, err)
+			continue
+		}
+		delete(manager.leases, address)
+		removed++
+	}
+	debuglog.Event("routes.purge", "removed=%d remaining=%d", removed, len(manager.leases))
+	debuglog.Error("routes.purge", joined)
+	return joined
 }
 
 func (manager *Manager) Apply(ctx context.Context, action routing.Action, addresses []netip.Addr, ttl time.Duration) error {

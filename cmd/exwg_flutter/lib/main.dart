@@ -470,6 +470,28 @@ class _ExWGShellState extends State<ExWGShell> {
     if (result != null && mounted) setState(() => _state = result);
   }
 
+  Future<void> _setFullTunnel(bool enabled) async {
+    if (enabled == _state.fullTunnel) return;
+    final result = await _run(
+      () => widget.backend.setFullTunnel(enabled),
+      success: enabled
+          ? tr(
+              context,
+              'Режим TUN включён — весь трафик через VPN',
+              'Full TUN enabled — all traffic via VPN',
+            )
+          : tr(
+              context,
+              'Включена маршрутизация по правилам',
+              'Split routing by rules enabled',
+            ),
+    );
+    if (result != null && mounted) {
+      setState(() => _state = result);
+      unawaited(_pollRouting());
+    }
+  }
+
   Future<void> _selectProfile(String id) async {
     if (_working || id == _state.selected) return;
     if (!_state.connected) {
@@ -713,6 +735,7 @@ class _ExWGShellState extends State<ExWGShell> {
                           disabled: !_ready || _working || _state.busy,
                           onToggle: _toggle,
                           onSelect: _selectProfile,
+                          onSetFullTunnel: _setFullTunnel,
                           onImportConfigs: () =>
                               _importProfiles(qrImage: false),
                           onImportQr: () => _importProfiles(qrImage: true),
@@ -723,6 +746,8 @@ class _ExWGShellState extends State<ExWGShell> {
                           details: _routing,
                           disabled: !_ready || _working || _state.busy,
                           sourceLocked: _state.connected,
+                          fullTunnel: _state.fullTunnel,
+                          onSetFullTunnel: _setFullTunnel,
                           onSave: _saveRouting,
                           onRefresh: () => _refreshRouting(),
                           onReset: () => _refreshRouting(reset: true),
@@ -1179,6 +1204,164 @@ class _LanguageSegment extends StatelessWidget {
   );
 }
 
+class _RoutingModeToggle extends StatelessWidget {
+  const _RoutingModeToggle({
+    super.key,
+    required this.fullTunnel,
+    required this.disabled,
+    required this.onChanged,
+    this.keyPrefix,
+  });
+
+  final bool fullTunnel;
+  final bool disabled;
+  final ValueChanged<bool> onChanged;
+  final String? keyPrefix;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    label: tr(context, 'Режим маршрутизации', 'Traffic routing mode'),
+    child: Opacity(
+      opacity: disabled ? 0.55 : 1.0,
+      child: IgnorePointer(
+        ignoring: disabled,
+        child: Container(
+          height: 30,
+          padding: const EdgeInsets.all(2),
+          decoration: BoxDecoration(
+            color: const Color(0xccd8d1c5),
+            border: Border.all(color: const Color(0xccffffff), width: 1.0),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _RoutingModeSegment(
+                key: keyPrefix != null
+                    ? ValueKey('$keyPrefix-mode-split')
+                    : null,
+                label: tr(context, 'Правила', 'Rules'),
+                selected: !fullTunnel,
+                selectedBackground: Colors.white,
+                selectedForeground: const Color(0xff17181a),
+                disabled: disabled,
+                onTap: () => onChanged(false),
+              ),
+              const SizedBox(width: 2),
+              _RoutingModeSegment(
+                key: keyPrefix != null
+                    ? ValueKey('$keyPrefix-mode-tun')
+                    : null,
+                icon: Icons.public_rounded,
+                label: tr(context, 'Весь трафик (TUN)', 'Full TUN'),
+                selected: fullTunnel,
+                selectedBackground: const Color(0xff14967b),
+                selectedForeground: Colors.white,
+                disabled: disabled,
+                onTap: () => onChanged(true),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+class _RoutingModeSegment extends StatelessWidget {
+  const _RoutingModeSegment({
+    super.key,
+    this.icon,
+    required this.label,
+    required this.selected,
+    required this.selectedBackground,
+    required this.selectedForeground,
+    required this.disabled,
+    required this.onTap,
+  });
+
+  final IconData? icon;
+  final String label;
+  final bool selected;
+  final Color selectedBackground;
+  final Color selectedForeground;
+  final bool disabled;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final disableAnimations =
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final foreground = selected
+        ? selectedForeground
+        : const Color(0xff6b675e);
+    return Semantics(
+      button: true,
+      selected: selected,
+      enabled: !disabled,
+      child: _PressableScale(
+        enabled: !disabled,
+        pressedScale: 0.96,
+        child: AnimatedContainer(
+          duration: disableAnimations
+              ? Duration.zero
+              : const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+          height: 24,
+          decoration: BoxDecoration(
+            color: selected ? selectedBackground : Colors.transparent,
+            borderRadius: BorderRadius.circular(6),
+            boxShadow: selected
+                ? const [
+                    BoxShadow(
+                      color: Color(0x1f000000),
+                      blurRadius: 3,
+                      offset: Offset(0, 1),
+                    ),
+                  ]
+                : null,
+          ),
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(6),
+            child: InkWell(
+              onTap: disabled ? null : onTap,
+              borderRadius: BorderRadius.circular(6),
+              hoverColor: selected
+                  ? Colors.transparent
+                  : const Color(0x33ffffff),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 9),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (icon != null) ...[
+                      Icon(icon, size: 12.5, color: foreground),
+                      const SizedBox(width: 4),
+                    ],
+                    Text(
+                      label,
+                      maxLines: 1,
+                      softWrap: false,
+                      style: TextStyle(
+                        fontSize: 11,
+                        height: 1.0,
+                        fontWeight:
+                            selected ? FontWeight.w700 : FontWeight.w500,
+                        color: foreground,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _ExWGMarkPainter extends CustomPainter {
   const _ExWGMarkPainter();
 
@@ -1368,9 +1551,11 @@ class GlassCard extends StatelessWidget {
     super.key,
     required this.child,
     this.padding = const EdgeInsets.all(20),
+    this.borderColor,
   });
   final Widget child;
   final EdgeInsets padding;
+  final Color? borderColor;
   @override
   Widget build(BuildContext context) => Container(
     padding: padding,
@@ -1381,7 +1566,10 @@ class GlassCard extends StatelessWidget {
         colors: [Color(0xe0f8f6f1), Color(0xccf0ece5)],
       ),
       borderRadius: BorderRadius.circular(20),
-      border: Border.all(color: const Color(0xd9ffffff), width: 1.0),
+      border: Border.all(
+        color: borderColor ?? const Color(0xd9ffffff),
+        width: 1.0,
+      ),
       boxShadow: const [
         BoxShadow(
           color: Color(0x145c4f3e),
@@ -1401,6 +1589,7 @@ class HomePage extends StatelessWidget {
     required this.disabled,
     required this.onToggle,
     required this.onSelect,
+    required this.onSetFullTunnel,
     required this.onImportConfigs,
     required this.onImportQr,
     required this.onEdit,
@@ -1410,6 +1599,7 @@ class HomePage extends StatelessWidget {
   final bool disabled;
   final VoidCallback onToggle;
   final ValueChanged<String> onSelect;
+  final ValueChanged<bool> onSetFullTunnel;
   final VoidCallback onImportConfigs;
   final VoidCallback onImportQr;
   final ValueChanged<UiProfile> onEdit;
@@ -1452,6 +1642,7 @@ class HomePage extends StatelessWidget {
                       selectDisabled: disabled,
                       manageDisabled: disabled || state.connected,
                       onSelect: onSelect,
+                      onSetFullTunnel: onSetFullTunnel,
                       onImportConfigs: onImportConfigs,
                       onImportQr: onImportQr,
                       onEdit: onEdit,
@@ -1556,22 +1747,38 @@ class _ConnectionPanel extends StatelessWidget {
                       ),
                       const SizedBox(width: 8),
                       Container(
+                        key: state.fullTunnel
+                            ? const ValueKey('home-tun-badge')
+                            : null,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 9,
                           vertical: 3.5,
                         ),
                         decoration: BoxDecoration(
-                          color: const Color(0xe6ffffff),
-                          border: Border.all(color: Colors.white),
+                          color: state.fullTunnel
+                              ? const Color(0xffdcf2eb)
+                              : const Color(0xe6ffffff),
+                          border: Border.all(
+                            color: state.fullTunnel
+                                ? const Color(0xffb5e2d4)
+                                : Colors.white,
+                          ),
                           borderRadius: BorderRadius.circular(999),
-                          boxShadow: const [
-                            BoxShadow(color: Color(0x0f5c4f3e), blurRadius: 6),
-                          ],
+                          boxShadow: state.fullTunnel
+                              ? null
+                              : const [
+                                  BoxShadow(
+                                    color: Color(0x0f5c4f3e),
+                                    blurRadius: 6,
+                                  ),
+                                ],
                         ),
-                        child: const Text(
-                          'AWG',
+                        child: Text(
+                          state.fullTunnel ? 'AWG · TUN' : 'AWG',
                           style: TextStyle(
-                            color: Color(0xff4a4843),
+                            color: state.fullTunnel
+                                ? const Color(0xff0f7b63)
+                                : const Color(0xff4a4843),
                             fontSize: 11,
                             fontWeight: FontWeight.w600,
                           ),
@@ -1933,6 +2140,7 @@ class _ProfilesPanel extends StatelessWidget {
     required this.selectDisabled,
     required this.manageDisabled,
     required this.onSelect,
+    required this.onSetFullTunnel,
     required this.onImportConfigs,
     required this.onImportQr,
     required this.onEdit,
@@ -1942,6 +2150,7 @@ class _ProfilesPanel extends StatelessWidget {
   final bool selectDisabled;
   final bool manageDisabled;
   final ValueChanged<String> onSelect;
+  final ValueChanged<bool> onSetFullTunnel;
   final VoidCallback onImportConfigs;
   final VoidCallback onImportQr;
   final ValueChanged<UiProfile> onEdit;
@@ -1955,48 +2164,54 @@ class _ProfilesPanel extends StatelessWidget {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  tr(context, 'Профили', 'Profiles'),
-                  style: const TextStyle(
-                    color: Color(0xff3d3b37),
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                if (state.profiles.isNotEmpty) ...[
-                  const SizedBox(width: 7),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 7,
-                      vertical: 1.5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xffe5dfd4),
-                      borderRadius: BorderRadius.circular(999),
-                    ),
+            Flexible(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
                     child: Text(
-                      '${state.profiles.length}',
+                      tr(context, 'Профили', 'Profiles'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        color: Color(0xff5c5952),
-                        fontSize: 11.5,
+                        color: Color(0xff3d3b37),
+                        fontSize: 15,
                         fontWeight: FontWeight.w600,
-                        fontFeatures: [FontFeature.tabularFigures()],
                       ),
                     ),
                   ),
+                  if (state.profiles.isNotEmpty) ...[
+                    const SizedBox(width: 7),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 1.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xffe5dfd4),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '${state.profiles.length}',
+                        style: const TextStyle(
+                          color: Color(0xff5c5952),
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
-              ],
-            ),
-            Text(
-              tr(context, 'routing.help · активен', 'routing.help · active'),
-              style: const TextStyle(
-                color: Color(0xff7a766e),
-                fontSize: 11.5,
-                fontWeight: FontWeight.w400,
               ),
+            ),
+            const SizedBox(width: 8),
+            _RoutingModeToggle(
+              key: const ValueKey('home-routing-mode'),
+              keyPrefix: 'home',
+              fullTunnel: state.fullTunnel,
+              disabled: selectDisabled,
+              onChanged: onSetFullTunnel,
             ),
           ],
         ),
@@ -2323,6 +2538,8 @@ class RulesPage extends StatefulWidget {
     required this.details,
     required this.disabled,
     required this.sourceLocked,
+    required this.fullTunnel,
+    required this.onSetFullTunnel,
     required this.onSave,
     required this.onRefresh,
     required this.onReset,
@@ -2332,6 +2549,8 @@ class RulesPage extends StatefulWidget {
   final RoutingDetails details;
   final bool disabled;
   final bool sourceLocked;
+  final bool fullTunnel;
+  final ValueChanged<bool> onSetFullTunnel;
   final Future<void> Function(String, String) onSave;
   final VoidCallback onRefresh;
   final VoidCallback onReset;
@@ -2416,6 +2635,77 @@ class _RulesPageState extends State<RulesPage> {
     child: SingleChildScrollView(
       child: Column(
         children: [
+          GlassCard(
+            key: const ValueKey('rules-traffic-mode-card'),
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+            borderColor: widget.fullTunnel ? const Color(0x6614967b) : null,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (widget.fullTunnel) ...[
+                            Container(
+                              width: 8,
+                              height: 8,
+                              decoration: const BoxDecoration(
+                                color: Color(0xff14967b),
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                          ],
+                          Flexible(
+                            child: Text(
+                              tr(
+                                context,
+                                'Режим маршрутизации',
+                                'Traffic routing mode',
+                              ),
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: Color(0xff17181a),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        widget.fullTunnel
+                            ? tr(
+                                context,
+                                'Режим TUN: весь трафик и DNS идут напрямую через VPN. Правила Direct / Block временно отключены и сохранены.',
+                                'Full TUN mode: all traffic and DNS go strictly through VPN. Direct / Block rules are temporarily bypassed and preserved.',
+                              )
+                            : tr(
+                                context,
+                                'Раздельная маршрутизация по правилам (Direct / Proxy / Block).',
+                                'Split routing by rules (Direct / Proxy / Block).',
+                              ),
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 16),
+                _RoutingModeToggle(
+                  key: const ValueKey('rules-routing-mode'),
+                  keyPrefix: 'rules',
+                  fullTunnel: widget.fullTunnel,
+                  disabled: widget.disabled,
+                  onChanged: widget.onSetFullTunnel,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 18),
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -2428,23 +2718,32 @@ class _RulesPageState extends State<RulesPage> {
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          Text(
-                            tr(context, 'Источник правил', 'Rules source'),
-                            style: const TextStyle(
-                              fontSize: 17,
-                              fontWeight: FontWeight.w700,
-                              color: Color(0xff17181a),
+                          Flexible(
+                            child: Text(
+                              tr(context, 'Источник правил', 'Rules source'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 17,
+                                fontWeight: FontWeight.w700,
+                                color: Color(0xff17181a),
+                              ),
                             ),
                           ),
+                          const SizedBox(width: 8),
                           Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 10,
                               vertical: 3,
                             ),
                             decoration: BoxDecoration(
-                              color: const Color(0xffdcf2eb),
+                              color: widget.fullTunnel
+                                  ? const Color(0xffe5dfd4)
+                                  : const Color(0xffdcf2eb),
                               border: Border.all(
-                                color: const Color(0xffb5e2d4),
+                                color: widget.fullTunnel
+                                    ? const Color(0xffd2c9ba)
+                                    : const Color(0xffb5e2d4),
                               ),
                               borderRadius: BorderRadius.circular(999),
                             ),
@@ -2454,16 +2753,26 @@ class _RulesPageState extends State<RulesPage> {
                                 Container(
                                   width: 7,
                                   height: 7,
-                                  decoration: const BoxDecoration(
-                                    color: Color(0xff14967b),
+                                  decoration: BoxDecoration(
+                                    color: widget.fullTunnel
+                                        ? const Color(0xff8a857c)
+                                        : const Color(0xff14967b),
                                     shape: BoxShape.circle,
                                   ),
                                 ),
                                 const SizedBox(width: 6),
                                 Text(
-                                  tr(context, 'Активна', 'Active'),
-                                  style: const TextStyle(
-                                    color: Color(0xff0f7b63),
+                                  widget.fullTunnel
+                                      ? tr(
+                                          context,
+                                          'Пауза · TUN',
+                                          'Paused · TUN',
+                                        )
+                                      : tr(context, 'Активна', 'Active'),
+                                  style: TextStyle(
+                                    color: widget.fullTunnel
+                                        ? const Color(0xff5c5952)
+                                        : const Color(0xff0f7b63),
                                     fontSize: 11.5,
                                     fontWeight: FontWeight.w600,
                                   ),

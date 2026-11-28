@@ -373,3 +373,37 @@ func (profile *Profile) Validate() error {
 	profile.DNSHosts = normalizedHosts
 	return nil
 }
+
+// FullTunnelProfile builds a validated proxy-only profile that preserves the
+// remote DNS settings from base (when present) and clears every Split rule and
+// static DnsHosts entry.
+func FullTunnelProfile(base *Profile) *Profile {
+	profile := &Profile{
+		Name:           "Full Tunnel (TUN)",
+		GlobalProxy:    BoolValue(true),
+		RouteOrder:     "block-proxy-direct",
+		DomainStrategy: "AsIs",
+		DNSHosts:       make(map[string]string),
+	}
+	if base != nil && (strings.TrimSpace(base.RemoteDNS) != "" ||
+		strings.TrimSpace(base.RemoteDNSType) != "" ||
+		strings.TrimSpace(base.RemoteDNSDomain) != "" ||
+		strings.TrimSpace(base.RemoteDNSIP) != "") {
+		profile.RemoteDNS = strings.TrimSpace(base.RemoteDNS)
+		profile.RemoteDNSType = strings.TrimSpace(base.RemoteDNSType)
+		profile.RemoteDNSDomain = strings.TrimSpace(base.RemoteDNSDomain)
+		profile.RemoteDNSIP = strings.TrimSpace(base.RemoteDNSIP)
+	} else {
+		profile.RemoteDNSType = "doh"
+		profile.RemoteDNSDomain = "dns.google"
+		profile.RemoteDNSIP = "8.8.8.8"
+	}
+	if err := profile.Validate(); err != nil {
+		profile.RemoteDNS = ""
+		profile.RemoteDNSType = "doh"
+		profile.RemoteDNSDomain = "dns.google"
+		profile.RemoteDNSIP = "8.8.8.8"
+		_ = profile.Validate()
+	}
+	return profile
+}

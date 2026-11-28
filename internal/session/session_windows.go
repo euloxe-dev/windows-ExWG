@@ -22,14 +22,18 @@ import (
 )
 
 type Session struct {
-	routes          *windowsroutes.Manager
-	udpDNS          *dns.Server
-	tcpDNS          *dns.Server
-	dnsRouter       *routing.DNSRouter
-	routingMu       sync.Mutex
-	routingID       string
-	routingSource   string
-	routingFallback atomic.Bool
+	routes           *windowsroutes.Manager
+	udpDNS           *dns.Server
+	tcpDNS           *dns.Server
+	dnsRouter        *routing.DNSRouter
+	routingMu        sync.Mutex
+	routingID        string
+	routingSource    string
+	routingOverrides string
+	routingProfile   *routing.Profile
+	parsedOverrides  routing.Overrides
+	routingFallback  atomic.Bool
+	fullTunnel       atomic.Bool
 
 	refreshCancel context.CancelFunc
 	refreshDone   chan struct{}
@@ -90,8 +94,8 @@ const (
 	routingNormalRefreshInterval = time.Hour
 )
 
-func Start(ctx context.Context, configText, routingInput, routingProfileID, routingOverrides string) (started *Session, startErr error) {
-	debuglog.Event("session.Start", "profileID=%s routingInputBytes=%d overrideBytes=%d", routingProfileID, len(routingInput), len(routingOverrides))
+func Start(ctx context.Context, configText, routingInput, routingProfileID, routingOverrides string, fullTunnel bool) (started *Session, startErr error) {
+	debuglog.Event("session.Start", "profileID=%s routingInputBytes=%d overrideBytes=%d fullTunnel=%t", routingProfileID, len(routingInput), len(routingOverrides), fullTunnel)
 	defer func() { debuglog.Error("session.Start", startErr) }()
 	config, err := awg.Parse(configText)
 	if err != nil {
@@ -108,16 +112,17 @@ func Start(ctx context.Context, configText, routingInput, routingProfileID, rout
 	if err != nil {
 		return nil, err
 	}
-	// Connecting never waits for the remote routing service. Prefer the last
-	// validated cache; if it is unavailable, start fail-closed as full proxy with
-	// the local rules that do not require GeoSite/GeoIP data. The background
-	// refresh below retries through the established tunnel and hot-applies the
-	// complete bundle when it becomes reachable.
-	profile, matcher, overrides, bundleUpdatedAt, fallback, err := loadRoutingOrFallback(cache, routingInput, routingOverrides)
+	// Connecting never waits for the remote routing service. In Full Tunnel mode
+	// all traffic and DNS go through the VPN without requiring routing.help. In
+	// Split mode prefer the last validated cache; if it is unavailable, start
+	// fail-closed as full proxy with the local rules that do not require
+	// GeoSite/GeoIP data. The background refresh below retries through the
+	// established tunnel and hot-applies the complete bundle when reachable.
+	profile, matcher, overrides, bundleUpdatedAt, fallback, err := loadSessionRouting(cache, routingInput, routingOverrides, fullTunnel)
 	if err != nil {
 		return nil, err
 	}
-	debuglog.Event("routing.compiled", "profile=%+v cacheTime=%s overrideBytes=%d fallback=%t", profile, bundleUpdatedAt, len(routingOverrides), fallback)
+	debuglog.Event("routing.compiled", "profile=%+v cacheTime=%s overrideBytes=%d fallback=%t fullTunnel=%t", profile, bundleUpdatedAt, len(routingOverrides), fallback, fullTunnel)
 
 	if err := tunnel.StopCompetingVPNs(ctx); err != nil {
 		return nil, err
@@ -125,8 +130,15 @@ func Start(ctx context.Context, configText, routingInput, routingProfileID, rout
 	if _, err := tunnel.InstallAndStart(ctx, preparedConfig); err != nil {
 		return nil, err
 	}
-	session := &Session{routingID: routingProfileID, routingSource: routingInput}
+	session := &Session{
+		routingID:        routingProfileID,
+		routingSource:    routingInput,
+		routingOverrides: routingOverrides,
+		routingProfile:   profile,
+		parsedOverrides:  overrides,
+	}
 	session.routingFallback.Store(fallback)
+	session.fullTunnel.Store(fullTunnel)
 	fail := func(cause error) (*Session, error) {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -169,7 +181,7 @@ func Start(ctx context.Context, configText, routingInput, routingProfileID, rout
 	go func() { debuglog.Error("DNS.TCP.ActivateAndServe", session.tcpDNS.ActivateAndServe()) }()
 	debuglog.Event("DNS.listen", "udp=127.0.0.1:53 tcp=127.0.0.1:53")
 
-	if err := session.applyDNSRoutes(ctx, profile, overrides); err != nil {
+	if err := session.applyDNSRoutes(ctx, profile, overrides, fullTunnel); err != nil {
 		debuglog.Error("session.rollback", session.Close())
 		return nil, err
 	}
@@ -185,36 +197,50 @@ func Start(ctx context.Context, configText, routingInput, routingProfileID, rout
 	session.refreshCancel = refreshCancel
 	session.refreshDone = make(chan struct{})
 	go session.dnsRouter.Warmup(refreshContext)
-	go session.refreshRouting(refreshContext, loader, cache, routingInput, routingOverrides, profile, bundleUpdatedAt, fallback)
+	go session.refreshRouting(refreshContext, loader, cache, routingInput, bundleUpdatedAt, fallback)
 	debuglog.Event("session.Start", "completed")
 	return session, nil
 }
 
-// ReloadRouting applies an already validated cache generation to the active
-// DNS/router state without restarting AWG. Non-bootstrap kernel route leases
-// are pruned so updated Direct/Proxy/Block rules take effect immediately.
-func (session *Session) ReloadRouting(ctx context.Context, routingOverrides string) error {
+// ReloadRouting applies an already validated cache generation or routing mode
+// switch (Split <-> Full Tunnel) to the active DNS/router state without
+// restarting AWG. On mode switches, managed host routes are purged immediately;
+// on rule reloads within the same mode, non-bootstrap leases are pruned with
+// the normal grace period.
+func (session *Session) ReloadRouting(ctx context.Context, routingOverrides string, fullTunnel bool) error {
 	session.routingMu.Lock()
 	defer session.routingMu.Unlock()
+	modeChanged := session.fullTunnel.Load() != fullTunnel
 	cache, err := routing.NewCache(session.routingID)
 	if err != nil {
 		return err
 	}
-	profile, matcher, overrides, updatedAt, fallback, err := loadRoutingOrFallback(cache, session.routingSource, routingOverrides)
+	profile, matcher, overrides, updatedAt, fallback, err := loadSessionRouting(cache, session.routingSource, routingOverrides, fullTunnel)
 	if err != nil {
 		return err
 	}
-	if err := session.reconcileDNSRoutes(ctx, profile, overrides); err != nil {
+	if err := session.reconcileDNSRoutes(ctx, profile, overrides, fullTunnel, modeChanged); err != nil {
 		return err
 	}
 	session.dnsRouter.Update(profile, matcher, overrides)
-	go session.dnsRouter.Warmup(context.Background())
+	session.routingOverrides = routingOverrides
+	session.routingProfile = profile
+	session.parsedOverrides = overrides
+	session.fullTunnel.Store(fullTunnel)
 	session.routingFallback.Store(fallback)
 	if err := windowsroutes.FlushDNSCache(); err != nil {
 		return err
 	}
-	debuglog.Event("routing.hotUpdate", "manual cacheTime=%s fallback=%t", updatedAt, fallback)
+	go session.dnsRouter.Warmup(context.Background())
+	debuglog.Event("routing.hotUpdate", "manual cacheTime=%s fallback=%t fullTunnel=%t modeChanged=%t", updatedAt, fallback, fullTunnel, modeChanged)
 	return nil
+}
+
+func (session *Session) FullTunnel() bool {
+	if session == nil {
+		return false
+	}
+	return session.fullTunnel.Load()
 }
 
 func (session *Session) UsingRoutingFallback() bool {
@@ -258,12 +284,23 @@ func (session *Session) Close() error {
 	return session.closeErr
 }
 
-func (session *Session) applyDNSRoutes(ctx context.Context, profile *routing.Profile, overrides routing.Overrides) error {
-	addresses, err := routing.DNSBootstrapAddresses(profile, overrides)
+func dnsBootstrapActions(fullTunnel bool) []routing.Action {
+	if fullTunnel {
+		return []routing.Action{routing.ActionProxy}
+	}
+	return []routing.Action{routing.ActionDirect, routing.ActionProxy}
+}
+
+func (session *Session) applyDNSRoutes(ctx context.Context, profile *routing.Profile, overrides routing.Overrides, fullTunnel bool) error {
+	actions := dnsBootstrapActions(fullTunnel)
+	addresses, err := routing.DNSBootstrapAddressesForActions(profile, overrides, actions...)
 	if err != nil {
 		return err
 	}
-	for _, action := range []routing.Action{routing.ActionDirect, routing.ActionProxy} {
+	if session.routes == nil {
+		return nil
+	}
+	for _, action := range actions {
 		if len(addresses[action]) == 0 {
 			continue
 		}
@@ -274,26 +311,34 @@ func (session *Session) applyDNSRoutes(ctx context.Context, profile *routing.Pro
 	return nil
 }
 
-func (session *Session) reconcileDNSRoutes(ctx context.Context, profile *routing.Profile, overrides routing.Overrides) error {
-	addresses, err := routing.DNSBootstrapAddresses(profile, overrides)
+func (session *Session) reconcileDNSRoutes(ctx context.Context, profile *routing.Profile, overrides routing.Overrides, fullTunnel, purge bool) error {
+	actions := dnsBootstrapActions(fullTunnel)
+	addresses, err := routing.DNSBootstrapAddressesForActions(profile, overrides, actions...)
 	if err != nil {
 		return err
 	}
-	if session.routes != nil {
+	if session.routes == nil {
+		return nil
+	}
+	for _, action := range actions {
+		if len(addresses[action]) == 0 {
+			continue
+		}
+		if err := session.routes.Apply(ctx, action, addresses[action], time.Hour); err != nil {
+			return err
+		}
+	}
+	if purge {
+		if err := session.routes.PurgeRoutes(ctx, addresses); err != nil {
+			return err
+		}
+	} else {
 		debuglog.Error("routing.pruneLeases", session.routes.PruneLeases(ctx, addresses))
 	}
-	for _, action := range []routing.Action{routing.ActionDirect, routing.ActionProxy} {
-		if len(addresses[action]) == 0 {
-			continue
-		}
-		if err := session.routes.Apply(ctx, action, addresses[action], time.Hour); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
-func (session *Session) refreshRouting(ctx context.Context, loader *routing.Loader, cache *routing.Cache, routingInput, routingOverrides string, profile *routing.Profile, updatedAt time.Time, fallback bool) {
+func (session *Session) refreshRouting(ctx context.Context, loader *routing.Loader, cache *routing.Cache, routingInput string, updatedAt time.Time, fallback bool) {
 	defer close(session.refreshDone)
 	dnsTicker := time.NewTicker(dnsRouteRefreshInterval)
 	firstRefresh := routingNormalRefreshInterval
@@ -303,50 +348,101 @@ func (session *Session) refreshRouting(ctx context.Context, loader *routing.Load
 	routingTimer := time.NewTimer(firstRefresh)
 	defer dnsTicker.Stop()
 	defer routingTimer.Stop()
-	currentProfile := profile
-	currentOverrides, _ := routing.ParseOverrides(routingOverrides)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-dnsTicker.C:
 			operationContext, cancel := context.WithTimeout(ctx, 10*time.Second)
-			debuglog.Error("routing.refreshDNSRoutes", session.applyDNSRoutes(operationContext, currentProfile, currentOverrides))
+			session.routingMu.Lock()
+			activeProfile := session.routingProfile
+			activeOverrides := session.parsedOverrides
+			activeFullTunnel := session.fullTunnel.Load()
+			session.routingMu.Unlock()
+			if activeProfile != nil {
+				debuglog.Error("routing.refreshDNSRoutes", session.applyDNSRoutes(operationContext, activeProfile, activeOverrides, activeFullTunnel))
+			}
 			cancel()
 		case <-routingTimer.C:
 			operationContext, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			session.routingMu.Lock()
 			bundle, bundleUpdatedAt, err := cache.LoadOrRefresh(operationContext, loader, routingInput, routing.CacheMaxAge)
+			session.routingMu.Lock()
+			isFullTunnel := session.fullTunnel.Load()
+			activeOverridesText := session.routingOverrides
 			var updatedProfile *routing.Profile
 			var updatedMatcher *routing.Matcher
 			var updatedOverrides routing.Overrides
 			if err == nil && bundleUpdatedAt.After(updatedAt) {
-				updatedProfile, updatedMatcher, updatedOverrides, err = compileRouting(bundle, routingOverrides)
+				if isFullTunnel {
+					var baseProfile *routing.Profile
+					if bundle != nil {
+						baseProfile = bundle.Profile
+					}
+					updatedOverrides, err = routing.FullTunnelOverrides(activeOverridesText)
+					if err == nil {
+						candidate := routing.FullTunnelProfile(baseProfile)
+						if session.routingProfile == nil || !remoteDNSEqual(session.routingProfile, candidate) {
+							updatedProfile = candidate
+							updatedMatcher = routing.NewFullTunnelMatcher()
+						} else {
+							updatedAt = bundleUpdatedAt
+						}
+					}
+				} else {
+					updatedProfile, updatedMatcher, updatedOverrides, err = compileRouting(bundle, activeOverridesText)
+				}
 			}
 			if err == nil && updatedProfile != nil {
-				err = session.reconcileDNSRoutes(operationContext, updatedProfile, updatedOverrides)
+				err = session.reconcileDNSRoutes(operationContext, updatedProfile, updatedOverrides, isFullTunnel, false)
 			}
 			if err == nil && updatedProfile != nil {
 				session.dnsRouter.Update(updatedProfile, updatedMatcher, updatedOverrides)
 				go session.dnsRouter.Warmup(ctx)
+				session.routingProfile = updatedProfile
+				session.parsedOverrides = updatedOverrides
 				session.routingFallback.Store(false)
-				fallback = false
-				currentProfile = updatedProfile
-				currentOverrides = updatedOverrides
 				updatedAt = bundleUpdatedAt
 				debuglog.Error("routing.FlushDNSCache", windowsroutes.FlushDNSCache())
-				debuglog.Event("routing.hotUpdate", "applied cacheTime=%s", updatedAt)
+				debuglog.Event("routing.hotUpdate", "applied cacheTime=%s fullTunnel=%t", updatedAt, isFullTunnel)
 			}
 			debuglog.Error("routing.hotUpdate", err)
+			isFallback := session.routingFallback.Load()
 			session.routingMu.Unlock()
 			cancel()
 			nextRefresh := routingNormalRefreshInterval
-			if fallback {
+			if isFallback {
 				nextRefresh = routingFallbackRetryInterval
 			}
 			routingTimer.Reset(nextRefresh)
 		}
 	}
+}
+
+func remoteDNSEqual(a, b *routing.Profile) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.RemoteDNS == b.RemoteDNS &&
+		a.RemoteDNSType == b.RemoteDNSType &&
+		a.RemoteDNSDomain == b.RemoteDNSDomain &&
+		a.RemoteDNSIP == b.RemoteDNSIP
+}
+
+func loadSessionRouting(cache *routing.Cache, source, routingOverrides string, fullTunnel bool) (*routing.Profile, *routing.Matcher, routing.Overrides, time.Time, bool, error) {
+	if fullTunnel {
+		overrides, err := routing.FullTunnelOverrides(routingOverrides)
+		if err != nil {
+			return nil, nil, routing.Overrides{}, time.Time{}, false, fmt.Errorf("локальные правила: %w", err)
+		}
+		var baseProfile *routing.Profile
+		if cache != nil && strings.TrimSpace(source) != "" {
+			if bundle, _, loadErr := cache.Load(source); loadErr == nil && bundle != nil {
+				baseProfile = bundle.Profile
+			}
+		}
+		return routing.FullTunnelProfile(baseProfile), routing.NewFullTunnelMatcher(), overrides, time.Time{}, false, nil
+	}
+	return loadRoutingOrFallback(cache, source, routingOverrides)
 }
 
 func loadRoutingOrFallback(cache *routing.Cache, source, routingOverrides string) (*routing.Profile, *routing.Matcher, routing.Overrides, time.Time, bool, error) {

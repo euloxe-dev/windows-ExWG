@@ -36,8 +36,9 @@ type Profile struct {
 // DPAPI-protected record prevents selecting or importing a server from making
 // the user's local routing rules appear to disappear.
 type RoutingSettings struct {
-	Source    string `json:"source"`
-	Overrides string `json:"overrides,omitempty"`
+	Source     string `json:"source"`
+	Overrides  string `json:"overrides,omitempty"`
+	FullTunnel bool   `json:"fullTunnel,omitempty"`
 }
 
 type Store struct {

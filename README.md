@@ -14,14 +14,14 @@
 
 Native Windows 10/11 x64 client for **AmneziaWG (AWG 2.1 / 3.0 / 3.1)** with domain-based split routing (`Direct / Proxy / Block`, `geosite.dat`, `geoip.dat`) and leak-free split DNS (`DoH` / `DoT`).
 
-- **Version**: `1.0.0` (Windows 10 / 11 x64)
+- **Version**: `1.0.1` (Windows 10 / 11 x64)
 - **Core**: Official [`amneziawg-windows/v3`](https://github.com/amnezia-vpn/amneziawg-windows/tree/v3.1.20260814) & [`amneziawg-go/v3`](https://github.com/amnezia-vpn/amneziawg-go/tree/v3.1.20260814) (`v3.1.20260814`) + embedded `Wintun`
 - **Mobile Companion**: **Ex WG for Android** (`1.0.0`)
 - **Feedback & Suggestions**: Telegram [@nexus_ray](https://t.me/nexus_ray)
 
 ### Key Features
 
-- **Domain & Geo Split Routing**: Routes `Direct` traffic (local services, banking, domestic sites) straight through the active physical gateway (`Ethernet` / `Wi-Fi`) and `Proxy` traffic through the encrypted AmneziaWG tunnel using domain rules, `geosite.dat`, and `geoip.dat`.
+- **Domain & Geo Split Routing + 1-Click Full TUN**: Switch instantaneously (even while connected) between **Rules** (`Direct` for local services/banking via physical gateway, `Proxy` via AmneziaWG using `geosite.dat` & `geoip.dat`) and **Full TUN** (100% of traffic and DNS strictly through the VPN tunnel).
 - **Split Encrypted DNS**: Resolves `Direct` domains via Domestic DNS and `Proxy` domains strictly inside the tunnel (`DoH` HTTP/2, `DoT`, TCP, UDP, `DnsHosts`) with `Stale-While-Revalidate` caching, `DoH` pre-warming, and TTL-scoped IPv4/IPv6 routes.
 - **Universal Rules & 1-Click Overrides**: Supports `https://routing.help/`, `happ://routing/...` deep links, Base64, JSON, and plain-text lists with a shared global cache (`global.nroute`). Test any domain route and switch categories (`Direct` / `Proxy` / `Block`) in one click on the **Rules** tab.
 - **Security & Reliability**: Profiles and keys are encrypted via **Windows DPAPI** (`%LOCALAPPDATA%\NexusClient\Profiles`), `wintun.dll` is embedded into `ExWGCore.exe`, **Hot-Switch** swaps profiles with automatic rollback, and a `SYNCHRONIZE` service watchdog cleans up adapters and routes even on forced termination.
@@ -60,14 +60,14 @@ Licensed under the [MIT License](LICENSE). Third-party components: [`amneziawg-w
 
 Нативный клиент Windows 10/11 x64 для **AmneziaWG (AWG 2.1 / 3.0 / 3.1)** со встроенной доменной маршрутизацией (`Direct / Proxy / Block`, `geosite.dat`, `geoip.dat`) и раздельным зашифрованным DNS (`DoH` / `DoT`).
 
-- **Версия**: `1.0.0` (Windows 10 / 11 x64)
+- **Версия**: `1.0.1` (Windows 10 / 11 x64)
 - **Ядро**: официальные [`amneziawg-windows/v3`](https://github.com/amnezia-vpn/amneziawg-windows/tree/v3.1.20260814) и [`amneziawg-go/v3`](https://github.com/amnezia-vpn/amneziawg-go/tree/v3.1.20260814) (`v3.1.20260814`) + встроенный `Wintun`
 - **Мобильная версия**: **Ex WG for Android** (`1.0.0`)
 - **Обратная связь и предложения**: Telegram [@nexus_ray](https://t.me/nexus_ray)
 
 ### Основные возможности
 
-- **Раздельная маршрутизация**: Направляет российские сайты и банки (`Direct`) напрямую через активный физический шлюз (`Ethernet` / `Wi-Fi`), а трафик `Proxy` — через зашифрованный туннель AmneziaWG (по доменам, `geosite.dat` и `geoip.dat`).
+- **Раздельная маршрутизация + режим «Весь трафик (TUN)»**: Мгновенное переключение в 1 клик (в том числе без разрыва VPN) между режимом **«Правила»** (`Direct` для локальных сервисов и банков через физический шлюз, `Proxy` через AmneziaWG по доменам, `geosite.dat` и `geoip.dat`) и режимом **«Весь трафик (TUN)»** (весь трафик и DNS строго через VPN).
 - **Раздельный DNS без утечек**: Разрешает `Direct`-домены через Domestic DNS, а `Proxy`-домены — строго внутри туннеля (`DoH` HTTP/2, `DoT`, TCP, UDP, `DnsHosts`) с кэшем `Stale-While-Revalidate`, прогревом `DoH` и маршрутами IPv4/IPv6 по DNS TTL.
 - **Универсальные правила и переопределения в 1 клик**: Поддержка подписок (`https://routing.help/`, `happ://routing/...`, Base64, JSON) и единого глобального кэша (`global.nroute`). На вкладке **«Правила»** можно проверить маршрут любого домена и переключить категорию (`Direct` / `Proxy` / `Block`).
 - **Надёжность и безопасность**: Профили и ключи зашифрованы через **Windows DPAPI**, `wintun.dll` встроен в `ExWGCore.exe`, переключение профилей (**Hot-Switch**) работает с автооткатом, а сторожевой таймер службы (`SYNCHRONIZE`) очищает адаптер и маршруты даже при принудительном завершении процесса.

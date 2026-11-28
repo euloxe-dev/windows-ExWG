@@ -64,7 +64,12 @@ void main() {
     expect(find.byTooltip('Удалить'), findsNWidgets(2));
     expect(find.byIcon(Icons.file_download_outlined), findsNothing);
 
-    await tester.tap(find.text('Правила'));
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('sidebar')),
+        matching: find.text('Правила'),
+      ),
+    );
     await tester.pumpAndSettle();
     expect(find.text('Правила / Маршрутизация'), findsOneWidget);
     expect(tester.getSize(find.byKey(const ValueKey('sidebar'))).width, 224);
@@ -125,7 +130,12 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Правила'));
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('sidebar')),
+        matching: find.text('Правила'),
+      ),
+    );
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('Direct'));
     await tester.tap(find.text('Direct'));
@@ -186,7 +196,12 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Правила'));
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('sidebar')),
+        matching: find.text('Правила'),
+      ),
+    );
     await tester.pumpAndSettle();
     expect(find.text('Состав routing-пакета'), findsOneWidget);
     expect(find.text('GeoSite'), findsOneWidget);
@@ -263,15 +278,40 @@ void main() {
       274,
     );
 
-    await tester.tap(find.text('Правила'));
+    await tester.tap(find.byKey(const ValueKey('home-mode-tun')));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
+    expect(find.byKey(const ValueKey('home-tun-badge')), findsOneWidget);
+    expect(
+      tester.getSize(find.byKey(const ValueKey('profiles-panel'))).height,
+      274,
+    );
+
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('sidebar')),
+        matching: find.text('Правила'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('Пауза · TUN'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('rules-mode-split')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('Активна'), findsOneWidget);
+
+    ScaffoldMessenger.of(
+      tester.element(find.byType(ExWGShell)),
+    ).clearSnackBars();
+    await tester.pumpAndSettle();
 
     for (var i = 0; i < 5; i++) {
       await tester.tap(find.byKey(const ValueKey('sidebar-version')));
     }
-    await tester.pump();
-    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(find.text('Диагностика / Debug'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
     await tester.pumpWidget(const SizedBox.shrink());
@@ -297,14 +337,18 @@ void main() {
     expect(find.text('Connection'), findsOneWidget);
     expect(find.text('Profiles'), findsOneWidget);
     expect(find.text('Home'), findsOneWidget);
-    expect(find.text('Rules'), findsOneWidget);
+    final sidebarRules = find.descendant(
+      of: find.byKey(const ValueKey('sidebar')),
+      matching: find.text('Rules'),
+    );
+    expect(sidebarRules, findsOneWidget);
     expect(find.text('Diagnostics'), findsNothing);
     await expectLater(
       find.byType(ExWGShell),
       matchesGoldenFile('goldens/exwg-home-en.png'),
     );
 
-    await tester.tap(find.text('Rules'));
+    await tester.tap(sidebarRules);
     await tester.pumpAndSettle();
     expect(find.text('Rules / Routing'), findsOneWidget);
     expect(find.text('Routing package contents'), findsOneWidget);
@@ -325,6 +369,132 @@ void main() {
     expect(find.text('Скрыть'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'full tunnel mode toggles from home and rules and translates cleanly',
+    (tester) async {
+      tester.view.physicalSize = const Size(1220, 760);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final backend = PreviewBackend(delay: Duration.zero);
+
+      await tester.pumpWidget(
+        ExWGApp(
+          backend: backend,
+          initialLanguage: AppLanguage.ru,
+          persistLanguage: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Initial state: Split ("Правила") active, TUN badge hidden, connected.
+      expect(find.byKey(const ValueKey('home-routing-mode')), findsOneWidget);
+      expect(find.byKey(const ValueKey('home-mode-split')), findsOneWidget);
+      expect(find.byKey(const ValueKey('home-mode-tun')), findsOneWidget);
+      expect(find.byKey(const ValueKey('home-tun-badge')), findsNothing);
+      expect(find.text('AWG'), findsOneWidget);
+      expect(find.text('Подключено'), findsOneWidget);
+      expect(find.text('Отключить'), findsOneWidget);
+
+      // Hot-switch to Full TUN while connected from Home.
+      await tester.tap(find.byKey(const ValueKey('home-mode-tun')));
+      await tester.pumpAndSettle();
+      expect(backend.fullTunnelChanges, [true]);
+      expect(find.byKey(const ValueKey('home-tun-badge')), findsOneWidget);
+      expect(find.text('AWG · TUN'), findsOneWidget);
+      expect(find.text('Подключено'), findsOneWidget);
+      expect(find.text('Отключить'), findsOneWidget);
+
+      // Navigate to Rules page and verify Russian Full TUN copy + Paused badge.
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('sidebar')),
+          matching: find.text('Правила'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('rules-traffic-mode-card')),
+        findsOneWidget,
+      );
+      expect(find.text('Режим маршрутизации'), findsOneWidget);
+      expect(
+        find.text(
+          'Режим TUN: весь трафик и DNS идут напрямую через VPN. Правила Direct / Block временно отключены и сохранены.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Пауза · TUN'), findsOneWidget);
+      expect(find.text('Активна'), findsNothing);
+
+      // Switch language to EN and verify all Full TUN strings translate.
+      await tester.tap(find.text('EN'));
+      await tester.pumpAndSettle();
+      expect(find.text('Traffic routing mode'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('rules-mode-tun')),
+          matching: find.text('Full TUN'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('rules-mode-split')),
+          matching: find.text('Rules'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.text(
+          'Full TUN mode: all traffic and DNS go strictly through VPN. Direct / Block rules are temporarily bypassed and preserved.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Paused · TUN'), findsOneWidget);
+      expect(find.text('Active'), findsNothing);
+
+      // Switch back to Split mode from Rules page.
+      await tester.tap(find.byKey(const ValueKey('rules-mode-split')));
+      await tester.pumpAndSettle();
+      expect(backend.fullTunnelChanges, [true, false]);
+      expect(find.text('Paused · TUN'), findsNothing);
+      expect(find.text('Active'), findsOneWidget);
+      expect(
+        find.text('Split routing by rules (Direct / Proxy / Block).'),
+        findsOneWidget,
+      );
+
+      // Return to Home and verify TUN badge is gone while still connected.
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('sidebar')),
+          matching: find.text('Home'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('home-tun-badge')), findsNothing);
+      expect(find.text('AWG'), findsOneWidget);
+      expect(find.text('Connected'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  test('models parse fullTunnel with false default', () {
+    expect(const UiState.empty().fullTunnel, isFalse);
+    expect(const RoutingDetails.empty().fullTunnel, isFalse);
+
+    final parsedState = UiState.fromJson(const {'fullTunnel': true});
+    expect(parsedState.fullTunnel, isTrue);
+    expect(parsedState.copyWith(fullTunnel: false).fullTunnel, isFalse);
+    expect(UiState.fromJson(const {}).fullTunnel, isFalse);
+
+    final parsedRouting = RoutingDetails.fromJson(const {'fullTunnel': true});
+    expect(parsedRouting.fullTunnel, isTrue);
+    expect(RoutingDetails.fromJson(const {}).fullTunnel, isFalse);
   });
 
   testWidgets('in-app update badge opens update dialog and installs update', (

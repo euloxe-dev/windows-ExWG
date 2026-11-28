@@ -3,9 +3,11 @@
 package windowsroutes
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 	"nexusclient/internal/routing"
@@ -85,5 +87,84 @@ func TestInterfaceByAliasMarksMissingInterface(t *testing.T) {
 	_, err := InterfaceByAlias("Ex WG test interface that must not exist")
 	if !errors.Is(err, ErrInterfaceNotFound) {
 		t.Fatalf("InterfaceByAlias error = %v, want ErrInterfaceNotFound", err)
+	}
+}
+
+func TestPurgeRoutesDropsNonMatchingLeasesImmediately(t *testing.T) {
+	keptProxy := netip.MustParseAddr("8.8.8.8")
+	switchedAction := netip.MustParseAddr("1.1.1.1")
+	directSite := netip.MustParseAddr("5.255.255.77")
+	directV6 := netip.MustParseAddr("2a02:6b8::2:242")
+	staleProxy := netip.MustParseAddr("142.250.74.14")
+
+	removed := make(map[netip.Addr]int)
+	manager := &Manager{
+		leases: map[netip.Addr]lease{
+			keptProxy:      {action: routing.ActionProxy, interfaceIndex: 10, expires: time.Now().Add(time.Hour)},
+			switchedAction: {action: routing.ActionDirect, interfaceIndex: 5, expires: time.Now().Add(time.Hour)},
+			directSite:     {action: routing.ActionDirect, interfaceIndex: 5, expires: time.Now().Add(time.Hour)},
+			directV6:       {action: routing.ActionDirect, interfaceIndex: 5, expires: time.Now().Add(time.Hour)},
+			staleProxy:     {action: routing.ActionProxy, interfaceIndex: 10, expires: time.Now().Add(time.Hour)},
+		},
+		removeRoutesFunc: func(_ context.Context, addr netip.Addr, keepInterface int) error {
+			removed[addr] = keepInterface
+			return nil
+		},
+	}
+
+	keep := map[routing.Action][]netip.Addr{
+		routing.ActionProxy: {keptProxy, switchedAction},
+	}
+	if err := manager.PurgeRoutes(context.Background(), keep); err != nil {
+		t.Fatalf("PurgeRoutes failed: %v", err)
+	}
+
+	if _, wasRemoved := removed[keptProxy]; wasRemoved {
+		t.Fatal("matching (address, action) lease must be preserved")
+	}
+	for _, wantRemoved := range []netip.Addr{switchedAction, directSite, directV6, staleProxy} {
+		keepIdx, ok := removed[wantRemoved]
+		if !ok {
+			t.Errorf("expected %s to be purged immediately", wantRemoved)
+		}
+		if keepIdx != 0 {
+			t.Errorf("expected keepInterfaceIndex=0 for %s, got %d", wantRemoved, keepIdx)
+		}
+		if _, stillTracked := manager.leases[wantRemoved]; stillTracked {
+			t.Errorf("expected %s to be deleted from leases", wantRemoved)
+		}
+	}
+	if len(manager.leases) != 1 {
+		t.Fatalf("expected only keptProxy in leases, got %#v", manager.leases)
+	}
+}
+
+func TestPurgeRoutesKeepsLeaseOnDeleteError(t *testing.T) {
+	failAddr := netip.MustParseAddr("5.255.255.77")
+	okAddr := netip.MustParseAddr("77.88.8.8")
+	deleteErr := errors.New("access denied")
+
+	manager := &Manager{
+		leases: map[netip.Addr]lease{
+			failAddr: {action: routing.ActionDirect, interfaceIndex: 5, expires: time.Now().Add(time.Hour)},
+			okAddr:   {action: routing.ActionDirect, interfaceIndex: 5, expires: time.Now().Add(time.Hour)},
+		},
+		removeRoutesFunc: func(_ context.Context, addr netip.Addr, _ int) error {
+			if addr == failAddr {
+				return deleteErr
+			}
+			return nil
+		},
+	}
+
+	err := manager.PurgeRoutes(context.Background(), nil)
+	if !errors.Is(err, deleteErr) {
+		t.Fatalf("expected deleteErr, got %v", err)
+	}
+	if _, kept := manager.leases[failAddr]; !kept {
+		t.Fatal("failed purge must retain lease for retry/cleanup")
+	}
+	if _, removed := manager.leases[okAddr]; removed {
+		t.Fatal("successful purge must remove lease even when another address failed")
 	}
 }

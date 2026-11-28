@@ -98,6 +98,44 @@ func TestRoutingSettingsRoundTripAndStayOutOfProfileList(t *testing.T) {
 	}
 }
 
+func TestRoutingSettingsPersistsFullTunnelAndDefaultsFalse(t *testing.T) {
+	store := &Store{directory: t.TempDir()}
+
+	// Legacy DPAPI record without fullTunnel field must default to FullTunnel=false.
+	legacyPlain := []byte(`{"source":"https://routing.help/","overrides":"direct domain:ru"}`)
+	legacyProtected, err := protect(legacyPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store.directory, routingSettingsFile), legacyProtected, 0600); err != nil {
+		t.Fatal(err)
+	}
+	loadedLegacy, exists, err := store.LoadRoutingSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exists || loadedLegacy.FullTunnel || loadedLegacy.Source != "https://routing.help/" || loadedLegacy.Overrides != "direct domain:ru" {
+		t.Fatalf("legacy load = %#v exists=%t, want FullTunnel=false", loadedLegacy, exists)
+	}
+
+	// Saving FullTunnel=true must persist cleanly across Save/Load.
+	wanted := RoutingSettings{
+		Source:     "https://routing.help/",
+		Overrides:  "direct domain:ru\ndns-proxy https://dns.quad9.net/dns-query 9.9.9.9",
+		FullTunnel: true,
+	}
+	if err := store.SaveRoutingSettings(wanted); err != nil {
+		t.Fatal(err)
+	}
+	actual, exists, err := store.LoadRoutingSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exists || actual != wanted {
+		t.Fatalf("settings=%#v exists=%t, want %#v", actual, exists, wanted)
+	}
+}
+
 func TestStoreSaveLoadDelete(t *testing.T) {
 	store := &Store{directory: t.TempDir()}
 	profile := Profile{
