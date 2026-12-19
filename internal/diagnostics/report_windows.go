@@ -77,8 +77,8 @@ func RunWithRoutingMode(ctx context.Context, configText, routingSource, routingP
 	var routingProfile *routing.Profile
 	var routingMatcher *routing.Matcher
 	if fullTunnel {
-		report.add("Режим маршрутизации", LevelPass, "Полный туннель (TUN) — весь трафик и DNS через VPN (правила Direct/Block отключены)")
-		report.Debug += "Routing mode: Full Tunnel (TUN)\n"
+		report.add("Режим маршрутизации", LevelPass, "Полный туннель (TUN) — весь публичный IPv4/IPv6 и DNS изолированы через VPN (WFP + Metric=0, LAN сохранён, правила Direct/Block отключены)")
+		report.Debug += "Routing mode: Full Tunnel (TUN, WFP kernel isolation + Metric=0, LAN preserved)\n"
 		routingMatcher = routing.NewFullTunnelMatcher()
 	} else if routingProfileID != "" && routingSource != "" {
 		cache, err := routing.NewCache(routingProfileID)

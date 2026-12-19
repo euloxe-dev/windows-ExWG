@@ -253,6 +253,12 @@ func (router *DNSRouter) snapshotWithOverrides() (*Profile, *Matcher, Overrides)
 	return router.Profile, router.Matcher, router.Overrides
 }
 
+func (router *DNSRouter) MatcherSnapshot() *Matcher {
+	router.mu.RLock()
+	defer router.mu.RUnlock()
+	return router.Matcher
+}
+
 func (router *DNSRouter) ServeDNS(writer dns.ResponseWriter, request *dns.Msg) {
 	debuglog.Event("DNS.request", "remote=%s\n%s", writer.RemoteAddr(), request.String())
 	response, err := router.Resolve(context.Background(), request)
@@ -320,6 +326,17 @@ func (router *DNSRouter) resolve(ctx context.Context, request *dns.Msg) (*dns.Ms
 	}
 	addresses, ttl := answerAddresses(response)
 	if len(addresses) > 0 && router.Routes != nil {
+		if matcher.IsFullTunnel() {
+			// Full Tunnel routes all public traffic via the Wintun split-default
+			// routes and kernel WFP isolation; avoid installing redundant /32
+			// host routes on every DNS lookup, and strip any AAAA answers when
+			// the tunnel has no usable IPv6.
+			if checker, ok := router.Routes.(IPv6RouteChecker); ok && !checker.SupportsIPv6(ActionProxy) {
+				stripIPv6Records(response)
+				router.updateCachedMessage(request, action, response)
+			}
+			return response, netip.Addr{}, nil
+		}
 		grouped := make(map[Action][]netip.Addr)
 		for _, address := range addresses {
 			resolvedAction := matcher.Route(domain, address)
@@ -328,12 +345,6 @@ func (router *DNSRouter) resolve(ctx context.Context, request *dns.Msg) (*dns.Ms
 				response.Authoritative = true
 				response.Answer = nil
 				return response, address.Unmap(), nil
-			}
-			if matcher.IsFullTunnel() {
-				unmapped := address.Unmap()
-				if !unmapped.IsGlobalUnicast() || unmapped.IsPrivate() {
-					continue
-				}
 			}
 			grouped[resolvedAction] = append(grouped[resolvedAction], address)
 		}
@@ -560,18 +571,12 @@ func (router *DNSRouter) revalidateCached(message *dns.Msg) {
 	close(pending.done)
 	router.stateMu.Unlock()
 
-	if err == nil && router.Routes != nil {
+	if err == nil && router.Routes != nil && !matcher.IsFullTunnel() {
 		addresses, ttl := answerAddresses(result)
 		grouped := make(map[Action][]netip.Addr)
 		for _, address := range addresses {
 			resolvedAction := matcher.Route(domain, address)
 			if resolvedAction != ActionBlock {
-				if matcher.IsFullTunnel() {
-					unmapped := address.Unmap()
-					if !unmapped.IsGlobalUnicast() || unmapped.IsPrivate() {
-						continue
-					}
-				}
 				grouped[resolvedAction] = append(grouped[resolvedAction], address)
 			}
 		}

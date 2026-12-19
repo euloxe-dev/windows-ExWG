@@ -43,6 +43,7 @@ type Manager struct {
 
 	mu               sync.Mutex
 	leases           map[netip.Addr]lease
+	firewall         *wfpFirewall
 	stop             chan struct{}
 	done             chan struct{}
 	changes          chan struct{}
@@ -159,9 +160,46 @@ func (manager *Manager) PurgeRoutes(ctx context.Context, keep map[routing.Action
 		delete(manager.leases, address)
 		removed++
 	}
+	if manager.removeRoutesFunc == nil {
+		extraRemoved, tableErr := purgeManagedRoutesTable(ctx, preserved, manager.gateways)
+		removed += extraRemoved
+		joined = errors.Join(joined, tableErr)
+	}
 	debuglog.Event("routes.purge", "removed=%d remaining=%d", removed, len(manager.leases))
 	debuglog.Error("routes.purge", joined)
 	return joined
+}
+
+func purgeManagedRoutesTable(ctx context.Context, preserved map[netip.Addr]routing.Action, gateways gatewayInfo) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	var table *windows.MibIpForwardTable2
+	if err := windows.GetIpForwardTable2(windows.AF_UNSPEC, &table); err != nil {
+		return 0, fmt.Errorf("не удалось прочитать маршруты: %w", err)
+	}
+	defer windows.FreeMibTable(unsafe.Pointer(table))
+	removed := 0
+	var joined error
+	for _, source := range table.Rows() {
+		row := source
+		if !isManagedHostRoute(row) {
+			continue
+		}
+		address := addressFromRaw(row.DestinationPrefix.Prefix)
+		if keepAction, ok := preserved[address]; ok {
+			if targetIdx, _, err := routeTarget(gateways, keepAction, address); err == nil && uint32(targetIdx) == row.InterfaceIndex {
+				continue
+			}
+		}
+		debuglog.Event("routes.purgeTable", "address=%s interface=%d metric=%d", address, row.InterfaceIndex, row.Metric)
+		if err := deleteIpForwardEntry(&row); err != nil {
+			joined = errors.Join(joined, err)
+			continue
+		}
+		removed++
+	}
+	return removed, joined
 }
 
 func (manager *Manager) Apply(ctx context.Context, action routing.Action, addresses []netip.Addr, ttl time.Duration) error {
@@ -230,12 +268,61 @@ func (manager *Manager) Close() error {
 	<-manager.done
 
 	manager.mu.Lock()
-	defer manager.mu.Unlock()
+	fw := manager.firewall
+	manager.firewall = nil
 	clear(manager.leases)
+	manager.mu.Unlock()
+	var joined error
+	if fw != nil {
+		joined = errors.Join(joined, fw.close())
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_, err := CleanupManagedRoutes(ctx)
-	return err
+	return errors.Join(joined, err)
+}
+
+func (manager *Manager) ApplyFirewall(fullTunnel bool) error {
+	manager.mu.Lock()
+	tunnelIndex := manager.gateways.TunnelIndex
+	fw := manager.firewall
+	manager.mu.Unlock()
+
+	luid, err := winipcfg.LUIDFromIndex(uint32(tunnelIndex))
+	if err != nil {
+		return fmt.Errorf("LUIDFromIndex(%d): %w", tunnelIndex, err)
+	}
+	if fw == nil {
+		opened, err := openWFPFirewall()
+		if err != nil {
+			return fmt.Errorf("не удалось включить WFP-защиту от утечек: %w", err)
+		}
+		manager.mu.Lock()
+		if manager.firewall == nil {
+			manager.firewall = opened
+			fw = opened
+		} else {
+			fw = manager.firewall
+			_ = opened.close()
+		}
+		manager.mu.Unlock()
+	}
+	if err := fw.applyMode(uint64(luid), fullTunnel); err != nil {
+		return fmt.Errorf("не удалось применить WFP-правила (fullTunnel=%t): %w", fullTunnel, err)
+	}
+	if fullTunnel {
+		if _, resetErr := resetNonTunnelPublicTCP(tunnelIndex); resetErr != nil {
+			debuglog.Error("tcp.resetNonTunnel", resetErr)
+		}
+	}
+	return nil
+}
+
+func (manager *Manager) FirewallMode() string {
+	manager.mu.Lock()
+	fw := manager.firewall
+	manager.mu.Unlock()
+	return fw.modeLabel()
 }
 
 func (manager *Manager) TunnelIndex() int {
@@ -245,6 +332,17 @@ func (manager *Manager) TunnelIndex() int {
 func (manager *Manager) UseLocalDNS(ctx context.Context) error {
 	if luid, err := winipcfg.LUIDFromIndex(uint32(manager.gateways.TunnelIndex)); err == nil {
 		_ = luid.FlushDNS(windows.AF_INET6)
+		for _, family := range []winipcfg.AddressFamily{windows.AF_INET, windows.AF_INET6} {
+			if ipif, err := luid.IPInterface(family); err == nil {
+				ipif.UseAutomaticMetric = false
+				ipif.Metric = 0
+				if setErr := ipif.Set(); setErr != nil {
+					debuglog.Error(fmt.Sprintf("routes.tunnelMetric.family%d", family), setErr)
+				} else {
+					debuglog.Event("routes.tunnelMetric", "index=%d family=%d metric=0 autoMetric=false", manager.gateways.TunnelIndex, family)
+				}
+			}
+		}
 	}
 	err := netsh(ctx, "interface", "ipv4", "set", "dnsservers",
 		"name="+strconv.Itoa(manager.gateways.TunnelIndex),

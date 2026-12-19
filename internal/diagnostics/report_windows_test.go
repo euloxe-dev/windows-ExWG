@@ -34,7 +34,7 @@ func TestRunWithRoutingModeFullTunnelReportsPassCheckWithoutBundle(t *testing.T)
 			if check.Level != LevelPass {
 				t.Fatalf("Режим маршрутизации level = %s, want pass", check.Level)
 			}
-			wantDetail := "Полный туннель (TUN) — весь трафик и DNS через VPN (правила Direct/Block отключены)"
+			wantDetail := "Полный туннель (TUN) — весь публичный IPv4/IPv6 и DNS изолированы через VPN (WFP + Metric=0, LAN сохранён, правила Direct/Block отключены)"
 			if check.Detail != wantDetail {
 				t.Fatalf("Режим маршрутизации detail = %q, want %q", check.Detail, wantDetail)
 			}

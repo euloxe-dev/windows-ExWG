@@ -384,13 +384,8 @@ func TestFullTunnelDNSResolvesAllDomainsViaProxyWithoutCallingDirect(t *testing.
 	if directHits.Load() != 0 {
 		t.Fatalf("Full Tunnel Resolve must never call Direct DNS, got %d hits", directHits.Load())
 	}
-	if len(routes.calls) != 3 {
-		t.Fatalf("expected 3 route Apply calls, got %d: %+v", len(routes.calls), routes.calls)
-	}
-	for _, call := range routes.calls {
-		if call.action != ActionProxy || len(call.addresses) != 1 || call.addresses[0].String() != "203.0.113.42" {
-			t.Fatalf("unexpected route call: %+v", call)
-		}
+	if len(routes.calls) != 0 {
+		t.Fatalf("Full Tunnel relies on tunnel default routes + WFP and must not add redundant /32 host routes, got %d calls: %+v", len(routes.calls), routes.calls)
 	}
 }
 
@@ -447,11 +442,15 @@ func TestFullTunnelDNSSkipsPrivateAndLoopbackRoutes(t *testing.T) {
 
 	reqMixed := new(dns.Msg)
 	reqMixed.SetQuestion("mixed.example.", dns.TypeA)
-	if _, err := router.Resolve(context.Background(), reqMixed); err != nil {
+	respMixed, err := router.Resolve(context.Background(), reqMixed)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(routes.calls) != 1 || routes.calls[0].action != ActionProxy || len(routes.calls[0].addresses) != 1 || routes.calls[0].addresses[0].String() != "203.0.113.20" {
-		t.Fatalf("only public IP should receive proxy route, got %+v", routes.calls)
+	if len(respMixed.Answer) != 2 {
+		t.Fatalf("expected both DNS records returned intact, got %v", respMixed.Answer)
+	}
+	if len(routes.calls) != 0 {
+		t.Fatalf("Full Tunnel must not install per-domain /32 host routes, got %+v", routes.calls)
 	}
 }
 

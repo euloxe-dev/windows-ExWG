@@ -189,6 +189,10 @@ func Start(ctx context.Context, configText, routingInput, routingProfileID, rout
 		debuglog.Error("session.rollback", session.Close())
 		return nil, err
 	}
+	if err := session.routes.ApplyFirewall(fullTunnel); err != nil {
+		debuglog.Error("session.rollback", session.Close())
+		return nil, err
+	}
 	if err := windowsroutes.FlushDNSCache(); err != nil {
 		debuglog.Error("session.rollback", session.Close())
 		return nil, fmt.Errorf("не удалось очистить DNS-кэш Windows: %w", err)
@@ -204,9 +208,10 @@ func Start(ctx context.Context, configText, routingInput, routingProfileID, rout
 
 // ReloadRouting applies an already validated cache generation or routing mode
 // switch (Split <-> Full Tunnel) to the active DNS/router state without
-// restarting AWG. On mode switches, managed host routes are purged immediately;
-// on rule reloads within the same mode, non-bootstrap leases are pruned with
-// the normal grace period.
+// restarting AWG. On mode switches, the DNS router switches before purging
+// managed host routes (preventing race re-insertion of Direct routes), WFP
+// leak protection is updated atomically, and stale physical-NIC public TCP
+// sockets are reset when entering Full Tunnel.
 func (session *Session) ReloadRouting(ctx context.Context, routingOverrides string, fullTunnel bool) error {
 	session.routingMu.Lock()
 	defer session.routingMu.Unlock()
@@ -219,10 +224,39 @@ func (session *Session) ReloadRouting(ctx context.Context, routingOverrides stri
 	if err != nil {
 		return err
 	}
-	if err := session.reconcileDNSRoutes(ctx, profile, overrides, fullTunnel, modeChanged); err != nil {
+	actions := dnsBootstrapActions(fullTunnel)
+	addresses, err := routing.DNSBootstrapAddressesForActions(profile, overrides, actions...)
+	if err != nil {
 		return err
 	}
+	if session.routes != nil {
+		for _, action := range actions {
+			if len(addresses[action]) == 0 {
+				continue
+			}
+			if err := session.routes.Apply(ctx, action, addresses[action], time.Hour); err != nil {
+				return err
+			}
+		}
+	}
+	previousProfile := session.routingProfile
+	previousMatcher := session.dnsRouter.MatcherSnapshot()
+	previousOverrides := session.parsedOverrides
 	session.dnsRouter.Update(profile, matcher, overrides)
+	if session.routes != nil {
+		if modeChanged {
+			if err := session.routes.PurgeRoutes(ctx, addresses); err != nil {
+				session.dnsRouter.Update(previousProfile, previousMatcher, previousOverrides)
+				return err
+			}
+			if err := session.routes.ApplyFirewall(fullTunnel); err != nil {
+				session.dnsRouter.Update(previousProfile, previousMatcher, previousOverrides)
+				return err
+			}
+		} else {
+			debuglog.Error("routing.pruneLeases", session.routes.PruneLeases(ctx, addresses))
+		}
+	}
 	session.routingOverrides = routingOverrides
 	session.routingProfile = profile
 	session.parsedOverrides = overrides
