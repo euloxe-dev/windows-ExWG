@@ -55,6 +55,7 @@ type UIState struct {
 	DownloadBPS     uint64      `json:"downloadBps"`
 	UploadBPS       uint64      `json:"uploadBps"`
 	FullTunnel      bool        `json:"fullTunnel"`
+	UseDoH          bool        `json:"useDoH"`
 }
 
 type ProfileEditor struct {
@@ -69,6 +70,8 @@ type RoutingDetails struct {
 	Source               string            `json:"source"`
 	Overrides            string            `json:"overrides"`
 	FullTunnel           bool              `json:"fullTunnel"`
+	UseDoH               bool              `json:"useDoH"`
+	ConfigDNS            []string          `json:"configDNS,omitempty"`
 	Summary              string            `json:"summary"`
 	RawProfile           string            `json:"rawProfile"`
 	UpdatedAt            string            `json:"updatedAt"`
@@ -126,6 +129,7 @@ type ExWGApp struct {
 	routingSource      string
 	routingRules       string
 	fullTunnel         bool
+	useDoH             bool
 	generationByConfig map[string]string
 	latestUpdate       *updater.UpdateInfo
 
@@ -206,6 +210,7 @@ func (app *ExWGApp) stateLocked() UIState {
 		DownloadBPS: app.downloadBPS,
 		UploadBPS:   app.uploadBPS,
 		FullTunnel:  app.fullTunnel,
+		UseDoH:      app.useDoH,
 	}
 	if app.latestUpdate != nil && app.latestUpdate.Available {
 		state.UpdateAvailable = true
@@ -301,6 +306,7 @@ func (app *ExWGApp) initializeRoutingSettings() error {
 	app.routingSource = settings.Source
 	app.routingRules = settings.Overrides
 	app.fullTunnel = settings.FullTunnel
+	app.useDoH = settings.UseDoH
 	app.mu.Unlock()
 	debuglog.Error("routing.settings.sync", app.syncRoutingProfiles(settings))
 	return nil
@@ -588,10 +594,11 @@ func (app *ExWGApp) startProfile(profile profiles.Profile) (UIState, error) {
 	routingSource := app.routingSource
 	routingRules := app.routingRules
 	fullTunnel := app.fullTunnel
+	useDoH := app.useDoH
 	app.mu.Unlock()
 	app.seedRoutingCache(sharedRoutingCacheID, routingSource)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	started, err := session.Start(ctx, profile.Config, routingSource, sharedRoutingCacheID, routingRules, fullTunnel)
+	started, err := session.Start(ctx, profile.Config, routingSource, sharedRoutingCacheID, routingRules, fullTunnel, useDoH)
 	cancel()
 	var initialStats tunnel.RuntimeStats
 	if err == nil {
@@ -636,6 +643,9 @@ func (app *ExWGApp) monitorRuntime(active *session.Session) {
 	defer ticker.Stop()
 	var previous tunnel.RuntimeStats
 	var previousAt time.Time
+	var lastRXBytes uint64
+	var lastRXAt time.Time
+	var txAtLastRX uint64
 	readFailures := 0
 	for range ticker.C {
 		app.mu.Lock()
@@ -657,8 +667,14 @@ func (app *ExWGApp) monitorRuntime(active *session.Session) {
 		cancel()
 		if err != nil {
 			readFailures++
-			if failure := runtimeHealthFailure(readFailures, time.Since(graceStart), tunnel.RuntimeStats{}, routing.ProxyHealth{}, err); failure != nil {
-				app.failActiveSession(active, failure)
+			hardErr, _ := evaluateTunnelHealth(tunnelHealthInput{
+				Now:          tickNow,
+				ReadFailures: readFailures,
+				ReadErr:      err,
+				ConnectedFor: tickNow.Sub(graceStart),
+			})
+			if hardErr != nil {
+				app.failActiveSession(active, hardErr)
 				return
 			}
 			continue
@@ -669,6 +685,11 @@ func (app *ExWGApp) monitorRuntime(active *session.Session) {
 			ticker.Reset(time.Second)
 		}
 		now := time.Now()
+		if stats.RX > lastRXBytes {
+			lastRXBytes = stats.RX
+			lastRXAt = now
+			txAtLastRX = stats.TX
+		}
 		var downloadBPS, uploadBPS uint64
 		if !previousAt.IsZero() {
 			seconds := now.Sub(previousAt).Seconds()
@@ -698,9 +719,75 @@ func (app *ExWGApp) monitorRuntime(active *session.Session) {
 			}
 		}
 		app.mu.Unlock()
+		keepalive := stats.PersistentKeepalive
+		if keepalive == 0 {
+			keepalive = active.PersistentKeepalive()
+		}
 		health := active.ProxyHealth()
-		if failure := runtimeHealthFailure(readFailures, time.Since(graceStart), stats, health, nil); failure != nil {
-			app.failActiveSession(active, failure)
+		hardErr, suspectReason := evaluateTunnelHealth(tunnelHealthInput{
+			Now:          now,
+			ReadFailures: readFailures,
+			ConnectedFor: now.Sub(graceStart),
+			Stats:        stats,
+			Health:       health,
+			Keepalive:    keepalive,
+			LastRXAt:     lastRXAt,
+			TXAtLastRX:   txAtLastRX,
+		})
+		if hardErr != nil {
+			app.failActiveSession(active, hardErr)
+			return
+		}
+		if suspectReason != "" {
+			threshold := handshakeStaleThreshold(keepalive)
+			debuglog.Event("wg.monitor.suspect", "reason=%s rx=%d tx=%d lastHandshake=%s keepalive=%s threshold=%s",
+				suspectReason, stats.RX, stats.TX, stats.LastHandshake.Format(time.RFC3339Nano), keepalive, threshold)
+			stillAlive := func() bool {
+				app.mu.Lock()
+				inactive := app.closing || app.active != active
+				app.mu.Unlock()
+				if inactive {
+					return true
+				}
+				probeCtx, probeCancel := context.WithTimeout(active.Context(), 3*time.Second)
+				fresh, freshErr := tunnel.ReadRuntimeStatsQuiet(probeCtx)
+				probeCancel()
+				if freshErr != nil {
+					return false
+				}
+				checkNow := time.Now()
+				if fresh.RX > lastRXBytes {
+					lastRXBytes = fresh.RX
+					lastRXAt = checkNow
+					txAtLastRX = fresh.TX
+					return true
+				}
+				if !fresh.LastHandshake.IsZero() && checkNow.Sub(fresh.LastHandshake) < threshold {
+					return true
+				}
+				return false
+			}
+			confirmedDead, probeErr := tunnel.ConfirmConnectivityLoss(
+				active.Context(),
+				active.TunnelIPv4(),
+				nil,
+				[]time.Duration{5 * time.Second, 10 * time.Second},
+				stillAlive,
+			)
+			app.mu.Lock()
+			inactive := app.closing || app.active != active
+			app.mu.Unlock()
+			if inactive {
+				return
+			}
+			if !confirmedDead {
+				debuglog.Event("wg.monitor.probeRecovered", "reason=%s probeErr=%v", suspectReason, probeErr)
+				graceStart = time.Now()
+				lastTick = graceStart
+				active.ResetTransports()
+				continue
+			}
+			app.failActiveSession(active, fmt.Errorf("%s; все резервные проверки недоступны: %w", suspectReason, probeErr))
 			return
 		}
 	}
@@ -716,17 +803,51 @@ func detectSystemWake(previousTick, currentTick time.Time) bool {
 		currentTick.Round(0).Sub(previousTick.Round(0)) > 5*time.Second
 }
 
-func runtimeHealthFailure(readFailures int, connectedFor time.Duration, stats tunnel.RuntimeStats, health routing.ProxyHealth, readErr error) error {
-	if readFailures >= 3 {
-		return fmt.Errorf("VPN-служба не отвечает три проверки подряд: %w", readErr)
+type tunnelHealthInput struct {
+	Now          time.Time
+	ReadFailures int
+	ReadErr      error
+	ConnectedFor time.Duration
+	Stats        tunnel.RuntimeStats
+	Health       routing.ProxyHealth
+	Keepalive    time.Duration
+	LastRXAt     time.Time
+	TXAtLastRX   uint64
+}
+
+func handshakeStaleThreshold(keepalive time.Duration) time.Duration {
+	const base = 180 * time.Second
+	if keepalive <= 0 {
+		return base
 	}
-	if connectedFor < 30*time.Second || health.ConsecutiveFailures < 3 {
-		return nil
+	candidate := 120*time.Second + keepalive + 30*time.Second
+	if candidate > base {
+		return candidate
 	}
-	if !stats.LastHandshake.IsZero() && time.Since(stats.LastHandshake) < 3*time.Minute {
-		return nil
+	return base
+}
+
+func evaluateTunnelHealth(in tunnelHealthInput) (hardErr error, suspectReason string) {
+	if in.ReadFailures >= 3 {
+		return fmt.Errorf("VPN-служба не отвечает три проверки подряд: %w", in.ReadErr), ""
 	}
-	return fmt.Errorf("Proxy DNS недоступен %d запросов подряд и туннель не подтверждает обмен", health.ConsecutiveFailures)
+	if in.ConnectedFor < 30*time.Second {
+		return nil, ""
+	}
+	threshold := handshakeStaleThreshold(in.Keepalive)
+	if !in.LastRXAt.IsZero() && in.Now.Sub(in.LastRXAt) < threshold {
+		return nil, ""
+	}
+	if !in.Stats.LastHandshake.IsZero() && in.Now.Sub(in.Stats.LastHandshake) < threshold {
+		return nil, ""
+	}
+	if in.Health.ConsecutiveFailures >= 3 {
+		return nil, fmt.Sprintf("Proxy DNS недоступен %d запросов подряд и туннель не подтверждает обмен (handshake/RX старше %s)", in.Health.ConsecutiveFailures, threshold)
+	}
+	if in.Keepalive > 0 && !in.Stats.LastHandshake.IsZero() && in.Stats.TX > in.TXAtLastRX {
+		return nil, fmt.Sprintf("нет ответа от сервера (TX=%d > %d, handshake/RX старше %s, keepalive=%s)", in.Stats.TX, in.TXAtLastRX, threshold, in.Keepalive)
+	}
+	return nil, ""
 }
 
 func (app *ExWGApp) failActiveSession(active *session.Session, cause error) {
@@ -755,15 +876,27 @@ func (app *ExWGApp) RoutingDetails() (RoutingDetails, error) {
 	routingSource := app.routingSource
 	routingRules := app.routingRules
 	fullTunnel := app.fullTunnel
+	useDoH := app.useDoH
+	selectedProfile, hasSelected := app.selectedProfileLocked()
 	app.mu.Unlock()
 	if strings.TrimSpace(routingSource) == "" {
 		routingSource = defaultRoutingSource
+	}
+	var configDNS []string
+	if hasSelected {
+		if parsed, err := awg.Parse(selectedProfile.Config); err == nil {
+			for _, addr := range parsed.TunnelDNSServers() {
+				configDNS = append(configDNS, addr.String())
+			}
+		}
 	}
 	app.seedRoutingCache(sharedRoutingCacheID, routingSource)
 	details := RoutingDetails{
 		Source:     routingSource,
 		Overrides:  routingRules,
 		FullTunnel: fullTunnel,
+		UseDoH:     useDoH,
+		ConfigDNS:  configDNS,
 		Summary:    "База правил загружается в фоне · локальные правила уже активны",
 	}
 	cache, err := routing.NewCache(sharedRoutingCacheID)
@@ -867,6 +1000,7 @@ func (app *ExWGApp) SaveRouting(source, overrides string) (RoutingDetails, error
 	previousSource := app.routingSource
 	previousOverrides := app.routingRules
 	fullTunnel := app.fullTunnel
+	useDoH := app.useDoH
 	if active != nil && source != previousSource {
 		app.mu.Unlock()
 		return RoutingDetails{}, errors.New("источник routing можно менять только при отключённом VPN")
@@ -892,14 +1026,14 @@ func (app *ExWGApp) SaveRouting(source, overrides string) (RoutingDetails, error
 		return RoutingDetails{}, err
 	}
 	if active != nil {
-		if err := active.ReloadRouting(ctx, overrides, fullTunnel); err != nil {
+		if err := active.ReloadRouting(ctx, overrides, fullTunnel, useDoH); err != nil {
 			return RoutingDetails{}, err
 		}
 	}
-	settings := profiles.RoutingSettings{Source: source, Overrides: overrides, FullTunnel: fullTunnel}
+	settings := profiles.RoutingSettings{Source: source, Overrides: overrides, FullTunnel: fullTunnel, UseDoH: useDoH}
 	if err := app.store.SaveRoutingSettings(settings); err != nil {
 		if active != nil {
-			debuglog.Error("routing.hotUpdate.rollback", active.ReloadRouting(ctx, previousOverrides, fullTunnel))
+			debuglog.Error("routing.hotUpdate.rollback", active.ReloadRouting(ctx, previousOverrides, fullTunnel, useDoH))
 		}
 		return RoutingDetails{}, err
 	}
@@ -908,7 +1042,7 @@ func (app *ExWGApp) SaveRouting(source, overrides string) (RoutingDetails, error
 	app.routingRules = overrides
 	app.mu.Unlock()
 	debuglog.Error("routing.settings.sync", app.syncRoutingProfiles(settings))
-	debuglog.Event("routing.settings.save", "sourceChanged=%t overrideBytes=%d overrideLines=%d profiles=%d fullTunnel=%t", sourceChanged, len(overrides), countNonEmptyLines(overrides), len(app.State().Profiles), fullTunnel)
+	debuglog.Event("routing.settings.save", "sourceChanged=%t overrideBytes=%d overrideLines=%d profiles=%d fullTunnel=%t useDoH=%t", sourceChanged, len(overrides), countNonEmptyLines(overrides), len(app.State().Profiles), fullTunnel, useDoH)
 	return app.RoutingDetails()
 }
 
@@ -928,6 +1062,7 @@ func (app *ExWGApp) SetFullTunnel(enabled bool) (UIState, error) {
 	source := app.routingSource
 	overrides := app.routingRules
 	previous := app.fullTunnel
+	useDoH := app.useDoH
 	app.busy = true
 	app.mu.Unlock()
 
@@ -938,7 +1073,7 @@ func (app *ExWGApp) SetFullTunnel(enabled bool) (UIState, error) {
 	defer cancel()
 
 	if active != nil {
-		if err := active.ReloadRouting(ctx, overrides, enabled); err != nil {
+		if err := active.ReloadRouting(ctx, overrides, enabled, useDoH); err != nil {
 			app.mu.Lock()
 			app.busy = false
 			state := app.stateLocked()
@@ -951,10 +1086,11 @@ func (app *ExWGApp) SetFullTunnel(enabled bool) (UIState, error) {
 		Source:     source,
 		Overrides:  overrides,
 		FullTunnel: enabled,
+		UseDoH:     useDoH,
 	}
 	if err := app.store.SaveRoutingSettings(settings); err != nil {
 		if active != nil {
-			debuglog.Error("routing.fullTunnel.rollback", active.ReloadRouting(ctx, overrides, previous))
+			debuglog.Error("routing.fullTunnel.rollback", active.ReloadRouting(ctx, overrides, previous, useDoH))
 		}
 		app.mu.Lock()
 		app.busy = false
@@ -980,6 +1116,64 @@ func (app *ExWGApp) SetFullTunnel(enabled bool) (UIState, error) {
 	return state, nil
 }
 
+func (app *ExWGApp) SetUseDoH(enabled bool) (RoutingDetails, error) {
+	app.mu.Lock()
+	if app.busy {
+		app.mu.Unlock()
+		return RoutingDetails{}, errors.New("операция уже выполняется")
+	}
+	if app.useDoH == enabled {
+		app.mu.Unlock()
+		return app.RoutingDetails()
+	}
+	active := app.active
+	source := app.routingSource
+	overrides := app.routingRules
+	fullTunnel := app.fullTunnel
+	previous := app.useDoH
+	app.busy = true
+	app.mu.Unlock()
+
+	if strings.TrimSpace(source) == "" {
+		source = defaultRoutingSource
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if active != nil {
+		if err := active.ReloadRouting(ctx, overrides, fullTunnel, enabled); err != nil {
+			app.mu.Lock()
+			app.busy = false
+			app.mu.Unlock()
+			debuglog.Error("routing.useDoH.reload", err)
+			return RoutingDetails{}, err
+		}
+	}
+	settings := profiles.RoutingSettings{
+		Source:     source,
+		Overrides:  overrides,
+		FullTunnel: fullTunnel,
+		UseDoH:     enabled,
+	}
+	if err := app.store.SaveRoutingSettings(settings); err != nil {
+		if active != nil {
+			debuglog.Error("routing.useDoH.rollback", active.ReloadRouting(ctx, overrides, fullTunnel, previous))
+		}
+		app.mu.Lock()
+		app.busy = false
+		app.mu.Unlock()
+		debuglog.Error("routing.useDoH.save", err)
+		return RoutingDetails{}, err
+	}
+
+	app.mu.Lock()
+	app.useDoH = enabled
+	app.busy = false
+	app.mu.Unlock()
+	debuglog.Event("routing.useDoH", "enabled=%t connected=%t", enabled, active != nil)
+	return app.RoutingDetails()
+}
+
 func (app *ExWGApp) RefreshRouting(reset bool) (RoutingDetails, error) {
 	app.mu.Lock()
 	if app.busy || (reset && app.active != nil) {
@@ -990,6 +1184,7 @@ func (app *ExWGApp) RefreshRouting(reset bool) (RoutingDetails, error) {
 	routingSource := app.routingSource
 	routingRules := app.routingRules
 	fullTunnel := app.fullTunnel
+	useDoH := app.useDoH
 	app.busy = true
 	app.mu.Unlock()
 	if reset || strings.TrimSpace(routingSource) == "" {
@@ -1002,20 +1197,21 @@ func (app *ExWGApp) RefreshRouting(reset bool) (RoutingDetails, error) {
 		_, _, err = cache.Refresh(ctx, routing.NewLoader(), routingSource)
 	}
 	if err == nil && reset {
-		settings := profiles.RoutingSettings{Source: routingSource, FullTunnel: false}
+		settings := profiles.RoutingSettings{Source: routingSource, FullTunnel: false, UseDoH: false}
 		err = app.store.SaveRoutingSettings(settings)
 		if err == nil {
 			app.mu.Lock()
 			app.routingSource = routingSource
 			app.routingRules = ""
 			app.fullTunnel = false
+			app.useDoH = false
 			app.mu.Unlock()
 			debuglog.Error("routing.settings.sync", app.syncRoutingProfiles(settings))
 			debuglog.Event("routing.settings.reset", "profiles=%d", len(app.State().Profiles))
 		}
 	}
 	if err == nil && active != nil && !reset {
-		err = active.ReloadRouting(ctx, routingRules, fullTunnel)
+		err = active.ReloadRouting(ctx, routingRules, fullTunnel, useDoH)
 	}
 	app.mu.Lock()
 	app.busy = false
@@ -1071,11 +1267,12 @@ func (app *ExWGApp) runDiagnostics(profile profiles.Profile) {
 	routingSource := app.routingSource
 	routingRules := app.routingRules
 	fullTunnel := app.fullTunnel
+	useDoH := app.useDoH
 	app.mu.Unlock()
 	app.seedRoutingCache(sharedRoutingCacheID, routingSource)
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	report := diagnostics.RunWithRoutingMode(ctx, profile.Config, routingSource, sharedRoutingCacheID, routingRules, fullTunnel)
+	report := diagnostics.RunWithRoutingOptions(ctx, profile.Config, routingSource, sharedRoutingCacheID, routingRules, fullTunnel, useDoH)
 	debuglog.Event("wg.diagnostics", "\n%s", report.Text())
 }
 
@@ -1149,10 +1346,11 @@ func (app *ExWGApp) refreshDueRouting(ctx context.Context, force bool) {
 		app.mu.Lock()
 		stillActive := app.active == active
 		currentFullTunnel := app.fullTunnel
+		currentUseDoH := app.useDoH
 		currentRules := app.routingRules
 		app.mu.Unlock()
 		if stillActive && !currentFullTunnel && !active.FullTunnel() && active.UsingRoutingFallback() {
-			debuglog.Error("wg.routing.hotApplyFallback", active.ReloadRouting(operationContext, currentRules, false))
+			debuglog.Error("wg.routing.hotApplyFallback", active.ReloadRouting(operationContext, currentRules, false, currentUseDoH))
 		}
 	}
 	cancel()

@@ -258,7 +258,7 @@ func TestFullTunnelProfileAndOverrides(t *testing.T) {
 		defaultProfile.RouteOrder != "block-proxy-direct" || defaultProfile.DomainStrategy != "AsIs" {
 		t.Fatalf("unexpected default FullTunnelProfile: %#v", defaultProfile)
 	}
-	if defaultProfile.RemoteDNSType != "doh" || defaultProfile.RemoteDNSDomain != "dns.google" || defaultProfile.RemoteDNSIP != "8.8.8.8" {
+	if defaultProfile.RemoteDNSType != "udp" || defaultProfile.RemoteDNSDomain != "" || defaultProfile.RemoteDNSIP != "8.8.8.8" {
 		t.Fatalf("unexpected default remote DNS: %#v", defaultProfile)
 	}
 	if len(defaultProfile.DirectSites) != 0 || len(defaultProfile.ProxySites) != 0 || len(defaultProfile.BlockSites) != 0 || len(defaultProfile.DNSHosts) != 0 {
@@ -283,17 +283,17 @@ func TestFullTunnelProfileAndOverrides(t *testing.T) {
 		t.Fatalf("expected split rules and DNSHosts cleared, got %#v", fromBase)
 	}
 
-	// Empty input gets resilient Cloudflare fallback.
+	// Empty input must NOT inject hardcoded DoH fallbacks.
 	emptyOv, err := FullTunnelOverrides("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := emptyOv.DNS["dns-proxy-fallback"]; len(got) != 1 || got[0] != "https://cloudflare-dns.com/dns-query 1.1.1.1" {
-		t.Fatalf("unexpected default fallback: %#v", emptyOv.DNS)
+	if len(emptyOv.DNS) != 0 {
+		t.Fatalf("FullTunnelOverrides must not inject hardcoded DoH fallbacks: %#v", emptyOv.DNS)
 	}
 
-	// Direct/Block/Proxy rules and dns-direct are stripped; dns-proxy is kept.
-	mixedInput := "direct domain:ru\nblock domain:ads.example\nproxy domain:youtube.com\ndns-direct 77.88.8.8\ndns-direct-fallback 77.88.8.1\ndns-proxy https://dns.quad9.net/dns-query 9.9.9.9"
+	// Direct/Block/Proxy rules and dns-direct are stripped; user dns-proxy & dns-proxy-fallback are kept.
+	mixedInput := "direct domain:ru\nblock domain:ads.example\nproxy domain:youtube.com\ndns-direct 77.88.8.8\ndns-direct-fallback 77.88.8.1\ndns-proxy https://dns.quad9.net/dns-query 9.9.9.9\ndns-proxy-fallback udp://1.0.0.1"
 	filtered, err := FullTunnelOverrides(mixedInput)
 	if err != nil {
 		t.Fatal(err)
@@ -310,16 +310,7 @@ func TestFullTunnelProfileAndOverrides(t *testing.T) {
 	if got := filtered.DNS["dns-proxy"]; len(got) != 1 || got[0] != "https://dns.quad9.net/dns-query 9.9.9.9" {
 		t.Fatalf("dns-proxy = %#v", got)
 	}
-	if got := filtered.DNS["dns-proxy-fallback"]; len(got) != 1 || got[0] != "https://cloudflare-dns.com/dns-query 1.1.1.1" {
+	if got := filtered.DNS["dns-proxy-fallback"]; len(got) != 1 || got[0] != "udp://1.0.0.1" {
 		t.Fatalf("dns-proxy-fallback = %#v", got)
-	}
-
-	// If primary dns-proxy is already 1.1.1.1, do not duplicate 1.1.1.1 as fallback.
-	cfPrimary, err := FullTunnelOverrides("dns-proxy https://cloudflare-dns.com/dns-query 1.1.1.1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cfPrimary.DNS["dns-proxy-fallback"]) != 0 {
-		t.Fatalf("expected no duplicate Cloudflare fallback when primary is 1.1.1.1, got %#v", cfPrimary.DNS)
 	}
 }

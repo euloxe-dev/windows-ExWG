@@ -14,6 +14,7 @@ abstract class ExWGBackend {
   Future<UiState> importProfiles(List<String> paths);
   Future<UiState> toggleConnection();
   Future<UiState> setFullTunnel(bool enabled);
+  Future<RoutingDetails> setUseDoH(bool enabled);
   Future<RoutingDetails> routingDetails();
   Future<RoutingDetails> saveRouting(String source, String overrides);
   Future<RoutingDetails> refreshRouting({bool reset = false});
@@ -161,6 +162,12 @@ class CoreProcessClient implements ExWGBackend {
       UiState.fromJson(_map(await _call('setFullTunnel', {'enabled': enabled})));
 
   @override
+  Future<RoutingDetails> setUseDoH(bool enabled) async =>
+      RoutingDetails.fromJson(
+        _map(await _call('setUseDoH', {'enabled': enabled})),
+      );
+
+  @override
   Future<RoutingDetails> routingDetails() async =>
       RoutingDetails.fromJson(_map(await _call('routingDetails')));
 
@@ -247,6 +254,8 @@ class PreviewBackend implements ExWGBackend {
   UpdateInfo? previewUpdate;
   bool updateInstalled = false;
   final List<bool> fullTunnelChanges = [];
+  final List<bool> useDoHChanges = [];
+  bool _useDoH = false;
   var _state = const UiState(
     profiles: [
       UiProfile(
@@ -284,6 +293,7 @@ class PreviewBackend implements ExWGBackend {
     bool? connected,
     String? status,
     bool? fullTunnel,
+    bool? useDoH,
   }) => UiState(
     profiles: _state.profiles,
     selected: selected ?? _state.selected,
@@ -296,6 +306,7 @@ class PreviewBackend implements ExWGBackend {
     downloadBps: connected == false ? 0 : _state.downloadBps,
     uploadBps: connected == false ? 0 : _state.uploadBps,
     fullTunnel: fullTunnel ?? _state.fullTunnel,
+    useDoH: useDoH ?? _state.useDoH,
     updateAvailable: _state.updateAvailable,
     latestVersion: _state.latestVersion,
   );
@@ -344,13 +355,21 @@ class PreviewBackend implements ExWGBackend {
   }
 
   @override
+  Future<RoutingDetails> setUseDoH(bool enabled) async {
+    useDoHChanges.add(enabled);
+    _useDoH = enabled;
+    _state = _copy(useDoH: enabled);
+    return routingDetails();
+  }
+
+  @override
   Future<RoutingDetails> routingDetails() => _later(
     RoutingDetails(
       source: 'https://routing.help/',
       overrides: 'proxy geosite:apple\ndirect domain:gov.ru',
       summary: 'Проверенный набор применён · обновляется при запуске',
       rawProfile:
-          '[Routing]\nRouteOrder = block,direct,proxy\nDNS.Direct = system\nDNS.Proxy = https://1.1.1.1/dns-query',
+          '[Routing]\nRouteOrder = block,direct,proxy\nDNS.Direct = system\nDNS.Proxy = udp://1.1.1.1',
       updatedAt: 'сегодня, 12:40',
       profileName: 'RoscomVPN',
       profileLastUpdated: 'сегодня, 11:38',
@@ -409,6 +428,8 @@ class PreviewBackend implements ExWGBackend {
       ],
       additionalFieldNames: const [],
       fullTunnel: _state.fullTunnel,
+      useDoH: _useDoH,
+      configDNS: const ['1.1.1.1'],
     ),
   );
   @override
@@ -471,6 +492,7 @@ class PreviewBackend implements ExWGBackend {
       downloadBps: _state.downloadBps,
       uploadBps: _state.uploadBps,
       fullTunnel: _state.fullTunnel,
+      useDoH: _state.useDoH,
       updateAvailable: info.available,
       latestVersion: info.latestVersion,
     );
@@ -495,7 +517,7 @@ interface=Ex WG index=27 mtu=1420 flags=up|running
 route.direct=gov.ru, *.ru, *.рф
 route.proxy=default IPv4/IPv6
 dns.direct=system
-dns.proxy=DoH HTTP/2
+dns.proxy=UDP 53 (.conf)
 last.win32=0
 last.wsa=0
 status=ready''';

@@ -3,6 +3,7 @@
 package session
 
 import (
+	"context"
 	"net/netip"
 	"testing"
 	"time"
@@ -16,12 +17,15 @@ func TestLoadRoutingOrFallbackStartsWithoutCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	profile, matcher, _, updatedAt, fallback, err := loadRoutingOrFallback(cache, "https://routing.example/profile", "direct apple.com")
+	profile, matcher, _, updatedAt, fallback, err := loadRoutingOrFallback(cache, "https://routing.example/profile", "direct apple.com", nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !fallback || !updatedAt.Equal(time.Time{}) || !bool(profile.GlobalProxy) {
 		t.Fatalf("fallback=%t updatedAt=%v globalProxy=%t", fallback, updatedAt, profile.GlobalProxy)
+	}
+	if profile.RemoteDNSType != "udp" || profile.DomesticDNSType != "udp" {
+		t.Fatalf("fallback default DNS must be plain udp, got remote=%q domestic=%q", profile.RemoteDNSType, profile.DomesticDNSType)
 	}
 	if got := matcher.Domain("apple.com"); got != routing.ActionDirect {
 		t.Fatalf("apple.com=%s, want direct", got)
@@ -78,7 +82,7 @@ func TestLoadSessionRoutingFullTunnelWorksWithoutCacheAndForcesProxy(t *testing.
 		t.Fatal(err)
 	}
 	overridesInput := "direct domain:ru\ndirect apple.com\ndirect 192.168.0.0/16\nblock ads.example\ndns-direct 77.88.8.8\ndns-proxy https://dns.quad9.net/dns-query 9.9.9.9"
-	profile, matcher, overrides, updatedAt, fallback, err := loadSessionRouting(cache, "https://routing.example/profile", overridesInput, true)
+	profile, matcher, overrides, updatedAt, fallback, err := loadSessionRouting(cache, "https://routing.example/profile", overridesInput, nil, true, false)
 	if err != nil {
 		t.Fatalf("Full Tunnel must start without cache: %v", err)
 	}
@@ -135,7 +139,8 @@ func TestLoadSessionRoutingFullTunnelBorrowsRemoteDNSFromCache(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	profile, matcher, _, _, fallback, err := loadSessionRouting(cache, source, "", true)
+	// With useDoH=true, Full Tunnel preserves cached DoH RemoteDNS and adds DoH fallback.
+	profile, matcher, overrides, _, fallback, err := loadSessionRouting(cache, source, "", []netip.Addr{netip.MustParseAddr("10.66.64.1")}, true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,10 +148,28 @@ func TestLoadSessionRoutingFullTunnelBorrowsRemoteDNSFromCache(t *testing.T) {
 		t.Fatalf("fallback=%t isFullTunnel=%t", fallback, matcher.IsFullTunnel())
 	}
 	if profile.RemoteDNSType != "doh" || profile.RemoteDNSDomain != "dns.quad9.net" || profile.RemoteDNSIP != "9.9.9.9" {
-		t.Fatalf("expected RemoteDNS borrowed from cached profile, got %#v", profile)
+		t.Fatalf("expected RemoteDNS borrowed from cached profile when useDoH=true, got %#v", profile)
+	}
+	if got := overrides.DNS["dns-proxy-fallback"]; len(got) != 1 || got[0] != "https://cloudflare-dns.com/dns-query 1.1.1.1" {
+		t.Fatalf("expected DoH fallback in Full Tunnel with useDoH=true, got %#v", got)
 	}
 	if len(profile.DirectSites) != 0 || len(profile.BlockSites) != 0 || len(profile.DNSHosts) != 0 {
 		t.Fatalf("expected Split rules and DNSHosts stripped in Full Tunnel, got %#v", profile)
+	}
+
+	// With useDoH=false (default), Full Tunnel uses .conf DNS over plain UDP 53 instead of DoH.
+	udpProfile, _, udpOverrides, _, _, err := loadSessionRouting(cache, source, "", []netip.Addr{
+		netip.MustParseAddr("10.66.64.1"),
+		netip.MustParseAddr("1.1.1.1"),
+	}, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if udpProfile.RemoteDNSType != "udp" || udpProfile.RemoteDNSIP != "10.66.64.1" || udpProfile.RemoteDNSDomain != "" {
+		t.Fatalf("expected plain UDP .conf DNS when useDoH=false, got %#v", udpProfile)
+	}
+	if got := udpOverrides.DNS["dns-proxy-fallback"]; len(got) != 1 || got[0] != "udp://1.1.1.1" {
+		t.Fatalf("expected second .conf DNS as UDP fallback, got %#v", got)
 	}
 }
 
@@ -156,14 +179,52 @@ func TestLoadSessionRoutingSplitDelegatesToSplitLoader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, matcher, _, _, fallback, err := loadSessionRouting(cache, "https://routing.example/profile", "direct apple.com", false)
+	profile, matcher, overrides, _, fallback, err := loadSessionRouting(cache, "https://routing.example/profile", "direct apple.com", []netip.Addr{netip.MustParseAddr("10.66.64.1")}, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !fallback || matcher.IsFullTunnel() {
 		t.Fatalf("expected Split fallback mode, got fallback=%t fullTunnel=%t", fallback, matcher.IsFullTunnel())
 	}
+	if profile.RemoteDNSType != "udp" || profile.RemoteDNSIP != "10.66.64.1" || profile.DomesticDNSType != "udp" || profile.DomesticDNSIP != "77.88.8.8" {
+		t.Fatalf("unexpected Split plain UDP DNS: profile=%+v overrides=%+v", profile, overrides)
+	}
 	if got := matcher.Domain("apple.com"); got != routing.ActionDirect {
 		t.Fatalf("apple.com = %s, want direct", got)
+	}
+}
+
+type stubBootstrapRoutes struct {
+	ipv4Calls [][]netip.Addr
+	ipv6Calls [][]netip.Addr
+	ipv6Err   error
+}
+
+func (s *stubBootstrapRoutes) Apply(_ context.Context, _ routing.Action, addresses []netip.Addr, _ time.Duration) error {
+	if len(addresses) > 0 && addresses[0].Is6() {
+		s.ipv6Calls = append(s.ipv6Calls, append([]netip.Addr(nil), addresses...))
+		return s.ipv6Err
+	}
+	s.ipv4Calls = append(s.ipv4Calls, append([]netip.Addr(nil), addresses...))
+	return nil
+}
+
+func TestApplyBootstrapRoutesSkipsUnavailableIPv6WhenIPv4Succeeded(t *testing.T) {
+	routes := &stubBootstrapRoutes{ipv6Err: routing.ErrDirectIPv6Unavailable}
+	addrs := []netip.Addr{
+		netip.MustParseAddr("10.66.64.1"),
+		netip.MustParseAddr("2606:4700:4700::1111"),
+	}
+	if err := applyBootstrapRoutes(context.Background(), routes, routing.ActionProxy, addrs); err != nil {
+		t.Fatalf("IPv6 ErrDirectIPv6Unavailable must be skipped when IPv4 succeeded: %v", err)
+	}
+	if len(routes.ipv4Calls) != 1 || len(routes.ipv6Calls) != 1 {
+		t.Fatalf("expected separate IPv4 and IPv6 Apply calls, got v4=%d v6=%d", len(routes.ipv4Calls), len(routes.ipv6Calls))
+	}
+
+	// If ONLY IPv6 is present and unavailable, the error must surface.
+	onlyV6 := &stubBootstrapRoutes{ipv6Err: routing.ErrDirectIPv6Unavailable}
+	if err := applyBootstrapRoutes(context.Background(), onlyV6, routing.ActionProxy, []netip.Addr{netip.MustParseAddr("2606:4700:4700::1111")}); err == nil {
+		t.Fatal("expected error when IPv6 is the only bootstrap address and is unavailable")
 	}
 }

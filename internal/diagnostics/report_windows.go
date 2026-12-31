@@ -6,10 +6,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 
@@ -56,6 +54,10 @@ func RunWithRouting(ctx context.Context, configText, routingSource, routingProfi
 }
 
 func RunWithRoutingMode(ctx context.Context, configText, routingSource, routingProfileID, routingOverrides string, fullTunnel bool) (report Report) {
+	return RunWithRoutingOptions(ctx, configText, routingSource, routingProfileID, routingOverrides, fullTunnel, false)
+}
+
+func RunWithRoutingOptions(ctx context.Context, configText, routingSource, routingProfileID, routingOverrides string, fullTunnel, useDoH bool) (report Report) {
 	report = Report{CreatedAt: time.Now(), Overall: "Соединение не подтверждено"}
 	defer func() { report.Debug += "\n" + SystemSnapshot() }()
 	config, configErr := awg.Parse(configText)
@@ -73,6 +75,7 @@ func RunWithRoutingMode(ctx context.Context, configText, routingSource, routingP
 			detail += ", MTU: " + mtu.Value
 		}
 		report.add("AWG-конфигурация", LevelPass, detail)
+		report.Debug += fmt.Sprintf("AWG DNS config: servers=%v useDoH=%t persistentKeepalive=%s\n", config.TunnelDNSServers(), useDoH, config.PersistentKeepalive())
 	}
 	var routingProfile *routing.Profile
 	var routingMatcher *routing.Matcher
@@ -128,16 +131,19 @@ func RunWithRoutingMode(ctx context.Context, configText, routingSource, routingP
 	report.add("Wintun-интерфейс", level, fmt.Sprintf("%s, индекс %d, MTU %d", status, adapter.Index, adapter.MTU))
 
 	runtimeStats, runtimeErr := tunnel.ReadRuntimeStats(ctx)
-	report.Debug += fmt.Sprintf("AWG runtime: peers=%d tx_bytes=%d rx_bytes=%d last_handshake=%s\nUAPI (key fields omitted):\n%s\n", runtimeStats.Peers, runtimeStats.TX, runtimeStats.RX, runtimeStats.LastHandshake.Format(time.RFC3339Nano), runtimeStats.Raw)
+	keepalive := runtimeStats.PersistentKeepalive
+	if keepalive == 0 {
+		keepalive = config.PersistentKeepalive()
+	}
+	report.Debug += fmt.Sprintf("AWG runtime: peers=%d tx_bytes=%d rx_bytes=%d last_handshake=%s persistent_keepalive=%s\nUAPI (key fields omitted):\n%s\n", runtimeStats.Peers, runtimeStats.TX, runtimeStats.RX, runtimeStats.LastHandshake.Format(time.RFC3339Nano), keepalive, runtimeStats.Raw)
 	if runtimeErr != nil {
 		report.add("Движок AWG", LevelFail, debuglog.ErrorDetail(runtimeErr))
 	} else {
 		report.add("Счётчики AWG", trafficLevel(runtimeStats.TX, runtimeStats.RX), fmt.Sprintf("отправлено %s, получено %s", formatBytes(runtimeStats.TX), formatBytes(runtimeStats.RX)))
 		if runtimeStats.LastHandshake.IsZero() {
-			report.add("Рукопожатие с сервером", LevelFail, "last_handshake_time_sec=0; handshake не зарегистрирован движком")
+			report.add("Рукопожатие с сервером", LevelFail, formatHandshakeDetail(time.Time{}, keepalive))
 		} else {
-			age := time.Since(runtimeStats.LastHandshake)
-			report.add("Рукопожатие с сервером", LevelPass, fmt.Sprintf("%s назад; тихий туннель не считается неисправным только по возрасту handshake", formatDuration(age)))
+			report.add("Рукопожатие с сервером", LevelPass, formatHandshakeDetail(runtimeStats.LastHandshake, keepalive))
 		}
 	}
 
@@ -157,14 +163,15 @@ func RunWithRoutingMode(ctx context.Context, configText, routingSource, routingP
 	}
 
 	foreignThroughTunnel := false
-	foreignRoute, foreignErr := bestRoute(ctx, "1.1.1.1")
+	foreignTargetIP, foreignTargetHost := resolveForeignRouteTarget(ctx)
+	foreignRoute, foreignErr := bestRoute(ctx, foreignTargetIP)
 	if foreignErr != nil {
 		report.add("Иностранный маршрут", LevelFail, debuglog.ErrorDetail(foreignErr))
 	} else if foreignRoute == adapter.Index {
 		foreignThroughTunnel = true
-		report.add("Иностранный маршрут", LevelPass, fmt.Sprintf("через AWG-интерфейс %d", foreignRoute))
+		report.add("Иностранный маршрут", LevelPass, fmt.Sprintf("через AWG-интерфейс %d (target=%s host=%s)", foreignRoute, foreignTargetIP, foreignTargetHost))
 	} else {
-		report.add("Иностранный маршрут", LevelFail, fmt.Sprintf("ушёл через интерфейс %d вместо AWG %d", foreignRoute, adapter.Index))
+		report.add("Иностранный маршрут", LevelFail, fmt.Sprintf("ушёл через интерфейс %d вместо AWG %d (target=%s host=%s)", foreignRoute, adapter.Index, foreignTargetIP, foreignTargetHost))
 	}
 
 	if fullTunnel {
@@ -206,10 +213,11 @@ func RunWithRoutingMode(ctx context.Context, configText, routingSource, routingP
 
 	if !foreignThroughTunnel {
 		report.add("HTTPS через VPN", LevelFail, "не проверялся: контрольный маршрут не направлен в AWG")
-	} else if err := checkHTTPS(ctx, tunnelAddress(config)); err != nil {
-		report.add("HTTPS через VPN", LevelFail, debuglog.ErrorDetail(err))
+	} else if probeResult, probeErr := tunnel.CheckConnectivity(ctx, tunnelAddress(config), nil); probeErr != nil {
+		report.add("HTTPS через VPN", LevelFail, debuglog.ErrorDetail(probeErr))
 	} else {
-		report.add("HTTPS через VPN", LevelPass, "контрольный запрос выполнен")
+		report.add("HTTPS через VPN", LevelPass, fmt.Sprintf("контрольный запрос выполнен: endpoint=%s status=%s protocol=%s latency=%s attempts=%d",
+			probeResult.Endpoint, probeResult.Status, probeResult.Protocol, probeResult.Latency.Round(time.Millisecond), probeResult.Attempts))
 	}
 
 	failures := report.count(LevelFail)
@@ -347,39 +355,43 @@ func bestRoute(ctx context.Context, target string) (int, error) {
 	return windowsroutes.BestRouteIndex(address.Unmap())
 }
 
-func checkHTTPS(ctx context.Context, source netip.Addr) error {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://1.1.1.1/cdn-cgi/trace", nil)
-	if err != nil {
-		return err
+func resolveForeignRouteTarget(ctx context.Context) (targetIP, targetHost string) {
+	host := primaryProbeHost()
+	if host != "" {
+		if addrs, err := queryDNS(ctx, dns.Fqdn(host)); err == nil && len(addrs) > 0 {
+			for _, addr := range addrs {
+				if addr.Is4() {
+					return addr.String(), host
+				}
+			}
+			return addrs[0].String(), host
+		}
 	}
-	dialer := &net.Dialer{Timeout: 8 * time.Second}
-	if source.IsValid() {
-		dialer.LocalAddr = &net.TCPAddr{IP: net.IP(source.AsSlice())}
+	return "198.51.100.1", "rfc5737-fallback"
+}
+
+func primaryProbeHost() string {
+	if len(tunnel.DefaultConnectivityEndpoints) == 0 {
+		return "cp.cloudflare.com"
 	}
-	client := &http.Client{
-		Timeout: 12 * time.Second,
-		Transport: &http.Transport{
-			Proxy:             nil,
-			DialContext:       dialer.DialContext,
-			ForceAttemptHTTP2: true,
-		},
+	parsed, err := url.Parse(tunnel.DefaultConnectivityEndpoints[0].URL)
+	if err != nil || parsed.Hostname() == "" {
+		return "cp.cloudflare.com"
 	}
-	defer client.CloseIdleConnections()
-	debuglog.Event("probe.HTTPS", "url=%s source=%s proxy=disabled", request.URL, source)
-	response, err := client.Do(request)
-	if err != nil {
-		return err
+	return parsed.Hostname()
+}
+
+func formatHandshakeDetail(lastHandshake time.Time, keepalive time.Duration) string {
+	var detail string
+	if lastHandshake.IsZero() {
+		detail = "last_handshake_time_sec=0; handshake не зарегистрирован движком"
+	} else {
+		detail = fmt.Sprintf("%s назад; тихий туннель не считается неисправным только по возрасту handshake", formatDuration(time.Since(lastHandshake)))
 	}
-	defer response.Body.Close()
-	body, readErr := io.ReadAll(io.LimitReader(response.Body, 4096))
-	debuglog.Event("probe.HTTPS.response", "status=%s protocol=%s headers=%v body(first4096)=%s", response.Status, response.Proto, response.Header, body)
-	if readErr != nil {
-		return fmt.Errorf("HTTPS response body: %w", readErr)
+	if keepalive > 0 {
+		detail += fmt.Sprintf("; PersistentKeepalive=%s", keepalive)
 	}
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTPS url=%s status=%s protocol=%s body(first4096)=%s", request.URL, response.Status, response.Proto, body)
-	}
-	return nil
+	return detail
 }
 
 func trafficLevel(tx, rx uint64) Level {
@@ -393,19 +405,7 @@ func trafficLevel(tx, rx uint64) Level {
 }
 
 func tunnelAddress(config *awg.Config) netip.Addr {
-	if config == nil {
-		return netip.Addr{}
-	}
-	field, ok := config.Interface.Fields["address"]
-	if !ok {
-		return netip.Addr{}
-	}
-	for _, value := range strings.Split(field.Value, ",") {
-		if prefix, err := netip.ParsePrefix(strings.TrimSpace(value)); err == nil && prefix.Addr().Is4() {
-			return prefix.Addr().Unmap()
-		}
-	}
-	return netip.Addr{}
+	return config.TunnelIPv4()
 }
 
 func formatDuration(duration time.Duration) string {

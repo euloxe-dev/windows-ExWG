@@ -42,6 +42,7 @@ class UiState {
     required this.downloadBps,
     required this.uploadBps,
     this.fullTunnel = false,
+    this.useDoH = false,
     this.updateAvailable = false,
     this.latestVersion = '',
   });
@@ -58,6 +59,7 @@ class UiState {
       downloadBps = 0,
       uploadBps = 0,
       fullTunnel = false,
+      useDoH = false,
       updateAvailable = false,
       latestVersion = '';
 
@@ -72,6 +74,7 @@ class UiState {
   final int downloadBps;
   final int uploadBps;
   final bool fullTunnel;
+  final bool useDoH;
   final bool updateAvailable;
   final String latestVersion;
 
@@ -89,6 +92,7 @@ class UiState {
     bool? busy,
     String? status,
     bool? fullTunnel,
+    bool? useDoH,
     bool? updateAvailable,
     String? latestVersion,
   }) => UiState(
@@ -103,6 +107,7 @@ class UiState {
     downloadBps: downloadBps,
     uploadBps: uploadBps,
     fullTunnel: fullTunnel ?? this.fullTunnel,
+    useDoH: useDoH ?? this.useDoH,
     updateAvailable: updateAvailable ?? this.updateAvailable,
     latestVersion: latestVersion ?? this.latestVersion,
   );
@@ -122,6 +127,7 @@ class UiState {
     downloadBps: (json['downloadBps'] as num?)?.toInt() ?? 0,
     uploadBps: (json['uploadBps'] as num?)?.toInt() ?? 0,
     fullTunnel: json['fullTunnel'] as bool? ?? false,
+    useDoH: json['useDoH'] as bool? ?? false,
     updateAvailable: json['updateAvailable'] as bool? ?? false,
     latestVersion: json['latestVersion'] as String? ?? '',
   );
@@ -271,6 +277,8 @@ class RoutingDetails {
     required this.warnings,
     required this.additionalFieldNames,
     this.fullTunnel = false,
+    this.useDoH = false,
+    this.configDNS = const [],
   });
 
   const RoutingDetails.empty()
@@ -307,7 +315,9 @@ class RoutingDetails {
       dnsHosts = const {},
       warnings = const [],
       additionalFieldNames = const [],
-      fullTunnel = false;
+      fullTunnel = false,
+      useDoH = false,
+      configDNS = const [];
 
   final String source;
   final String overrides;
@@ -343,6 +353,8 @@ class RoutingDetails {
   final List<String> warnings;
   final List<String> additionalFieldNames;
   final bool fullTunnel;
+  final bool useDoH;
+  final List<String> configDNS;
 
   factory RoutingDetails.fromJson(Map<String, dynamic> json) => RoutingDetails(
     source: json['source'] as String? ?? 'https://routing.help/',
@@ -379,6 +391,8 @@ class RoutingDetails {
     warnings: _strings(json['warnings']),
     additionalFieldNames: _strings(json['additionalFieldNames']),
     fullTunnel: json['fullTunnel'] as bool? ?? false,
+    useDoH: json['useDoH'] as bool? ?? false,
+    configDNS: _strings(json['configDNS']),
   );
 
   static List<String> _strings(dynamic value) => value is List

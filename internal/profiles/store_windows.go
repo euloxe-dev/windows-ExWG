@@ -39,6 +39,7 @@ type RoutingSettings struct {
 	Source     string `json:"source"`
 	Overrides  string `json:"overrides,omitempty"`
 	FullTunnel bool   `json:"fullTunnel,omitempty"`
+	UseDoH     bool   `json:"useDoH,omitempty"`
 }
 
 type Store struct {

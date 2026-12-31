@@ -306,15 +306,15 @@ func (profile *Profile) Validate() error {
 	if strings.TrimSpace(profile.RemoteDNS) == "" &&
 		strings.TrimSpace(profile.RemoteDNSDomain) == "" &&
 		strings.TrimSpace(profile.RemoteDNSIP) == "" {
-		profile.RemoteDNSType = "doh"
-		profile.RemoteDNSDomain = "dns.google"
+		profile.RemoteDNSType = "udp"
+		profile.RemoteDNSDomain = ""
 		profile.RemoteDNSIP = "8.8.8.8"
 	}
 	if strings.TrimSpace(profile.DomesticDNS) == "" &&
 		strings.TrimSpace(profile.DomesticDNSDomain) == "" &&
 		strings.TrimSpace(profile.DomesticDNSIP) == "" {
-		profile.DomesticDNSType = "doh"
-		profile.DomesticDNSDomain = "cloudflare-dns.com"
+		profile.DomesticDNSType = "udp"
+		profile.DomesticDNSDomain = ""
 		profile.DomesticDNSIP = "1.1.1.1"
 	}
 	switch profile.DomainStrategy {
@@ -394,16 +394,227 @@ func FullTunnelProfile(base *Profile) *Profile {
 		profile.RemoteDNSDomain = strings.TrimSpace(base.RemoteDNSDomain)
 		profile.RemoteDNSIP = strings.TrimSpace(base.RemoteDNSIP)
 	} else {
-		profile.RemoteDNSType = "doh"
-		profile.RemoteDNSDomain = "dns.google"
+		profile.RemoteDNSType = "udp"
+		profile.RemoteDNSDomain = ""
 		profile.RemoteDNSIP = "8.8.8.8"
 	}
 	if err := profile.Validate(); err != nil {
 		profile.RemoteDNS = ""
-		profile.RemoteDNSType = "doh"
-		profile.RemoteDNSDomain = "dns.google"
+		profile.RemoteDNSType = "udp"
+		profile.RemoteDNSDomain = ""
 		profile.RemoteDNSIP = "8.8.8.8"
 		_ = profile.Validate()
 	}
 	return profile
+}
+
+// ApplyDNSMode returns cloned copies of base and overrides with Proxy/Direct
+// DNS endpoints adjusted for the active DNS transport mode. By default
+// (useDoH == false), Proxy DNS prefers plain UDP/TCP 53 against [Interface] DNS
+// servers from the WireGuard/AmneziaWG config (falling back to plain UDP 53 to
+// the profile's IP), while Direct DNS uses plain UDP/TCP 53 with a collision
+// guard against Proxy bootstrap IPs. When useDoH == true, the routing profile's
+// DoH settings are preserved (with a secondary DoH fallback in Full Tunnel).
+func ApplyDNSMode(base *Profile, overrides Overrides, configDNS []netip.Addr, fullTunnel, useDoH bool) (*Profile, Overrides) {
+	var p *Profile
+	if base != nil {
+		cloned := *base
+		p = &cloned
+	} else {
+		p = &Profile{
+			Name:           "Custom",
+			GlobalProxy:    BoolValue(true),
+			RouteOrder:     "block-proxy-direct",
+			DomainStrategy: "IPIfNonMatch",
+			DNSHosts:       make(map[string]string),
+		}
+	}
+
+	outOverrides := overrides
+	outOverrides.DNS = make(map[string][]string, len(overrides.DNS))
+	for key, values := range overrides.DNS {
+		if len(values) > 0 {
+			outOverrides.DNS[key] = append([]string(nil), values...)
+		}
+	}
+
+	if useDoH {
+		if len(outOverrides.DNS["dns-proxy"]) == 0 {
+			kind := strings.ToLower(strings.TrimSpace(p.RemoteDNSType))
+			remoteLower := strings.ToLower(strings.TrimSpace(p.RemoteDNS))
+			if kind != "doh" && kind != "dot" &&
+				!strings.HasPrefix(remoteLower, "https://") &&
+				!strings.HasPrefix(remoteLower, "tls://") {
+				ip := extractPlainDNSIP(p.RemoteDNSIP, p.RemoteDNSDomain, p.RemoteDNS, "8.8.8.8")
+				domain, resolvedIP := dohHostForIP(ip)
+				p.RemoteDNSType = "doh"
+				p.RemoteDNS = ""
+				p.RemoteDNSDomain = domain
+				p.RemoteDNSIP = resolvedIP
+			}
+		}
+		if fullTunnel && len(outOverrides.DNS["dns-proxy-fallback"]) == 0 {
+			primaryIsCloudflare := false
+			if primaries := outOverrides.DNS["dns-proxy"]; len(primaries) > 0 {
+				primaryIsCloudflare = endpointTargetsIP(primaries[len(primaries)-1], "1.1.1.1")
+			} else {
+				primaryIsCloudflare = strings.TrimSpace(p.RemoteDNSIP) == "1.1.1.1" ||
+					endpointTargetsIP(p.RemoteDNSDomain, "1.1.1.1") ||
+					endpointTargetsIP(p.RemoteDNS, "1.1.1.1")
+			}
+			if primaryIsCloudflare {
+				outOverrides.DNS["dns-proxy-fallback"] = []string{"https://dns.google/dns-query 8.8.8.8"}
+			} else {
+				outOverrides.DNS["dns-proxy-fallback"] = []string{"https://cloudflare-dns.com/dns-query 1.1.1.1"}
+			}
+		}
+		return p, outOverrides
+	}
+
+	// Default mode (useDoH == false): plain UDP/TCP 53 inside the tunnel.
+	normalizedConfigDNS := make([]netip.Addr, 0, len(configDNS))
+	seenConfigDNS := make(map[netip.Addr]bool, len(configDNS))
+	for _, addr := range configDNS {
+		addr = addr.Unmap()
+		if !addr.IsValid() || seenConfigDNS[addr] {
+			continue
+		}
+		seenConfigDNS[addr] = true
+		normalizedConfigDNS = append(normalizedConfigDNS, addr)
+	}
+
+	if len(outOverrides.DNS["dns-proxy"]) == 0 {
+		if len(normalizedConfigDNS) > 0 {
+			p.RemoteDNSType = "udp"
+			p.RemoteDNS = ""
+			p.RemoteDNSDomain = ""
+			p.RemoteDNSIP = normalizedConfigDNS[0].String()
+			if len(outOverrides.DNS["dns-proxy-fallback"]) == 0 && len(normalizedConfigDNS) > 1 {
+				limit := len(normalizedConfigDNS)
+				if limit > 4 {
+					limit = 4
+				}
+				fallbacks := make([]string, 0, limit-1)
+				for _, addr := range normalizedConfigDNS[1:limit] {
+					fallbacks = append(fallbacks, formatUDPEndpoint(addr))
+				}
+				outOverrides.DNS["dns-proxy-fallback"] = fallbacks
+			}
+		} else {
+			ip := extractPlainDNSIP(p.RemoteDNSIP, p.RemoteDNSDomain, p.RemoteDNS, "8.8.8.8")
+			p.RemoteDNSType = "udp"
+			p.RemoteDNS = ""
+			p.RemoteDNSDomain = ""
+			p.RemoteDNSIP = ip
+			if len(outOverrides.DNS["dns-proxy-fallback"]) == 0 {
+				if ip == "1.1.1.1" {
+					outOverrides.DNS["dns-proxy-fallback"] = []string{"udp://8.8.8.8"}
+				} else {
+					outOverrides.DNS["dns-proxy-fallback"] = []string{"udp://1.1.1.1"}
+				}
+			}
+		}
+	}
+
+	if !fullTunnel && len(outOverrides.DNS["dns-direct"]) == 0 {
+		directIP := extractPlainDNSIP(p.DomesticDNSIP, p.DomesticDNSDomain, p.DomesticDNS, "77.88.8.8")
+		proxyIPs := make(map[string]bool)
+		for _, addr := range normalizedConfigDNS {
+			proxyIPs[addr.String()] = true
+		}
+		if ip := parseIPOrBootstrap(p.RemoteDNSIP); ip != "" {
+			proxyIPs[ip] = true
+		}
+		for _, raw := range outOverrides.DNS["dns-proxy"] {
+			if ip := parseIPOrBootstrap(raw); ip != "" {
+				proxyIPs[ip] = true
+			}
+		}
+		for _, raw := range outOverrides.DNS["dns-proxy-fallback"] {
+			if ip := parseIPOrBootstrap(raw); ip != "" {
+				proxyIPs[ip] = true
+			}
+		}
+		if proxyIPs[directIP] {
+			for _, candidate := range []string{"77.88.8.8", "8.8.4.4", "9.9.9.9", "1.0.0.1"} {
+				if !proxyIPs[candidate] {
+					directIP = candidate
+					break
+				}
+			}
+		}
+		p.DomesticDNSType = "udp"
+		p.DomesticDNS = ""
+		p.DomesticDNSDomain = ""
+		p.DomesticDNSIP = directIP
+	}
+
+	return p, outOverrides
+}
+
+func dohHostForIP(ip string) (domain, bootstrapIP string) {
+	switch strings.TrimSpace(ip) {
+	case "8.8.8.8":
+		return "dns.google", "8.8.8.8"
+	case "1.1.1.1":
+		return "cloudflare-dns.com", "1.1.1.1"
+	case "9.9.9.9":
+		return "dns.quad9.net", "9.9.9.9"
+	case "94.140.14.14":
+		return "dns.adguard-dns.com", "94.140.14.14"
+	default:
+		return "dns.google", "8.8.8.8"
+	}
+}
+
+func formatUDPEndpoint(ip netip.Addr) string {
+	ip = ip.Unmap()
+	if ip.Is6() {
+		return "udp://[" + ip.String() + "]"
+	}
+	return "udp://" + ip.String()
+}
+
+func extractPlainDNSIP(ipField, domainField, legacyField, fallback string) string {
+	for _, candidate := range []string{ipField, domainField, legacyField} {
+		if ip := parseIPOrBootstrap(candidate); ip != "" {
+			return ip
+		}
+	}
+	return fallback
+}
+
+func parseIPOrBootstrap(raw string) string {
+	parts := strings.Fields(strings.TrimSpace(raw))
+	if len(parts) == 0 {
+		return ""
+	}
+	if len(parts) >= 2 {
+		if addr, err := netip.ParseAddr(strings.TrimSpace(parts[1])); err == nil {
+			return addr.Unmap().String()
+		}
+	}
+	token := strings.TrimSpace(parts[0])
+	if addr, err := netip.ParseAddr(token); err == nil {
+		return addr.Unmap().String()
+	}
+	if ap, err := netip.ParseAddrPort(token); err == nil {
+		return ap.Addr().Unmap().String()
+	}
+	if known := defaultBootstrapIP(token); known != "" {
+		return known
+	}
+	rawURL := token
+	if !strings.Contains(rawURL, "://") {
+		rawURL = "udp://" + rawURL
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	host := parsed.Hostname()
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().String()
+	}
+	return defaultBootstrapIP(host)
 }

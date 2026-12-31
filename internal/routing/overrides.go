@@ -112,15 +112,6 @@ func FullTunnelOverrides(input string) (Overrides, error) {
 			result.DNS["dns-proxy-fallback"] = append([]string(nil), values...)
 		}
 	}
-	if len(result.DNS["dns-proxy-fallback"]) == 0 {
-		primaryIsCloudflare := false
-		if primaries := result.DNS["dns-proxy"]; len(primaries) > 0 {
-			primaryIsCloudflare = endpointTargetsIP(primaries[len(primaries)-1], "1.1.1.1")
-		}
-		if !primaryIsCloudflare {
-			result.DNS["dns-proxy-fallback"] = []string{"https://cloudflare-dns.com/dns-query 1.1.1.1"}
-		}
-	}
 	return result, nil
 }
 
@@ -134,7 +125,11 @@ func endpointTargetsIP(raw, targetIP string) bool {
 	}
 	rawURL := parts[0]
 	if !strings.Contains(rawURL, "://") {
-		rawURL = "udp://" + rawURL
+		if ip, err := netip.ParseAddr(rawURL); err == nil && ip.Is6() {
+			rawURL = "udp://[" + ip.String() + "]"
+		} else {
+			rawURL = "udp://" + rawURL
+		}
 	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {

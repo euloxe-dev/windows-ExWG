@@ -50,3 +50,23 @@ func TestRunWithRoutingModeFullTunnelReportsPassCheckWithoutBundle(t *testing.T)
 		t.Fatalf("expected Режим маршрутизации check in report: %+v", report.Checks)
 	}
 }
+
+func TestDiagnosticsUsesNeutralProbeHostAndReportsKeepalive(t *testing.T) {
+	host := primaryProbeHost()
+	if host == "" || host == "1.1.1.1" || strings.Contains(host, "1.1.1.1") {
+		t.Fatalf("primaryProbeHost() = %q, must be neutral non-raw-IP host", host)
+	}
+	if host != "cp.cloudflare.com" {
+		t.Fatalf("primaryProbeHost() = %q, want cp.cloudflare.com", host)
+	}
+
+	detailWithKeepalive := formatHandshakeDetail(time.Now().Add(-30*time.Second), 25*time.Second)
+	if !strings.Contains(detailWithKeepalive, "PersistentKeepalive=25s") {
+		t.Fatalf("expected PersistentKeepalive in handshake detail, got %q", detailWithKeepalive)
+	}
+
+	detailWithoutKeepalive := formatHandshakeDetail(time.Now().Add(-30*time.Second), 0)
+	if strings.Contains(detailWithoutKeepalive, "PersistentKeepalive") {
+		t.Fatalf("unexpected PersistentKeepalive when keepalive==0: %q", detailWithoutKeepalive)
+	}
+}

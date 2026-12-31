@@ -345,7 +345,8 @@ class _ExWGShellState extends State<ExWGShell> {
     try {
       final state = await widget.backend.state();
       if (mounted) setState(() => _state = state);
-      if (_page == AppPage.rules && _routing.profileName.isEmpty) {
+      if (_page == AppPage.rules &&
+          (_routing.profileName.isEmpty || _routing.useDoH != state.useDoH)) {
         await _pollRouting();
       }
     } catch (_) {}
@@ -492,6 +493,26 @@ class _ExWGShellState extends State<ExWGShell> {
     }
   }
 
+  Future<void> _setUseDoH(bool enabled) async {
+    if (enabled == _routing.useDoH && enabled == _state.useDoH) return;
+    final result = await _run(
+      () => widget.backend.setUseDoH(enabled),
+      success: enabled
+          ? tr(context, 'DoH включён', 'DoH enabled')
+          : tr(
+              context,
+              'DNS из .conf (UDP/TCP 53)',
+              'Using .conf DNS (UDP/TCP 53)',
+            ),
+    );
+    if (result != null && mounted) {
+      setState(() {
+        _routing = result;
+        _state = _state.copyWith(useDoH: result.useDoH);
+      });
+    }
+  }
+
   Future<void> _selectProfile(String id) async {
     if (_working || id == _state.selected) return;
     if (!_state.connected) {
@@ -626,7 +647,15 @@ class _ExWGShellState extends State<ExWGShell> {
           ? tr(context, 'Правила восстановлены', 'Rules restored')
           : tr(context, 'Правила обновлены', 'Rules updated'),
     );
-    if (result != null && mounted) setState(() => _routing = result);
+    if (result != null && mounted) {
+      setState(() {
+        _routing = result;
+        _state = _state.copyWith(
+          fullTunnel: result.fullTunnel,
+          useDoH: result.useDoH,
+        );
+      });
+    }
   }
 
   Future<RouteCheckResult?> _checkRoute(String domain) =>
@@ -748,6 +777,7 @@ class _ExWGShellState extends State<ExWGShell> {
                           sourceLocked: _state.connected,
                           fullTunnel: _state.fullTunnel,
                           onSetFullTunnel: _setFullTunnel,
+                          onSetUseDoH: _setUseDoH,
                           onSave: _saveRouting,
                           onRefresh: () => _refreshRouting(),
                           onReset: () => _refreshRouting(reset: true),
@@ -2540,6 +2570,7 @@ class RulesPage extends StatefulWidget {
     required this.sourceLocked,
     required this.fullTunnel,
     required this.onSetFullTunnel,
+    required this.onSetUseDoH,
     required this.onSave,
     required this.onRefresh,
     required this.onReset,
@@ -2551,6 +2582,7 @@ class RulesPage extends StatefulWidget {
   final bool sourceLocked;
   final bool fullTunnel;
   final ValueChanged<bool> onSetFullTunnel;
+  final ValueChanged<bool> onSetUseDoH;
   final Future<void> Function(String, String) onSave;
   final VoidCallback onRefresh;
   final VoidCallback onReset;
@@ -3014,7 +3046,11 @@ class _RulesPageState extends State<RulesPage> {
                   url: widget.details.geoIPURL,
                 ),
                 const SizedBox(height: 12),
-                _DNSDetails(details: widget.details),
+                _DNSDetails(
+                  details: widget.details,
+                  disabled: widget.disabled,
+                  onSetUseDoH: widget.onSetUseDoH,
+                ),
                 const SizedBox(height: 8),
                 TextField(
                   key: const ValueKey('routing-search'),
@@ -3403,62 +3439,134 @@ class _GeoAssetRow extends StatelessWidget {
 }
 
 class _DNSDetails extends StatelessWidget {
-  const _DNSDetails({required this.details});
+  const _DNSDetails({
+    required this.details,
+    required this.disabled,
+    required this.onSetUseDoH,
+  });
   final RoutingDetails details;
+  final bool disabled;
+  final ValueChanged<bool> onSetUseDoH;
+
   @override
-  Widget build(BuildContext context) => ExpansionTile(
-    tilePadding: EdgeInsets.zero,
-    childrenPadding: const EdgeInsets.only(bottom: 10),
-    title: const Text('DNS', style: TextStyle(fontWeight: FontWeight.w700)),
-    subtitle: Text(
-      'Direct: ${_formatDnsShort(details.domesticDNSType, details.domesticDNS, details.domesticDNSDomain)}   /   Proxy: ${_formatDnsShort(details.remoteDNSType, details.remoteDNS, details.remoteDNSDomain)}',
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-    ),
-    children: [
-      _InfoLine(
-        label: tr(context, 'Direct DNS (напрямую)', 'Direct DNS (bypass VPN)'),
-        value: _dnsDescription(
-          details.domesticDNSType,
-          details.domesticDNS,
-          details.domesticDNSDomain,
-          details.domesticDNSIP,
-        ),
+  Widget build(BuildContext context) {
+    final disableAnimations =
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    return ExpansionTile(
+      tilePadding: EdgeInsets.zero,
+      childrenPadding: const EdgeInsets.only(bottom: 10),
+      title: const Text('DNS', style: TextStyle(fontWeight: FontWeight.w700)),
+      subtitle: Text(
+        _effectiveDnsSubtitle(details),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
       ),
-      const SizedBox(height: 7),
-      _InfoLine(
-        label: tr(context, 'Proxy DNS (через VPN)', 'Proxy DNS (via VPN)'),
-        value: _dnsDescription(
-          details.remoteDNSType,
-          details.remoteDNS,
-          details.remoteDNSDomain,
-          details.remoteDNSIP,
+      children: [
+        _InfoLine(
+          label: tr(
+            context,
+            'Direct DNS (напрямую)',
+            'Direct DNS (bypass VPN)',
+          ),
+          value: _effectiveDirectDnsDescription(details),
         ),
-      ),
-      const SizedBox(height: 7),
-      _InfoLine(
-        label: tr(
-          context,
-          'Статические домены (DNS hosts)',
-          'Static domains (DNS hosts)',
+        const SizedBox(height: 7),
+        _InfoLine(
+          label: tr(context, 'Proxy DNS (через VPN)', 'Proxy DNS (via VPN)'),
+          value: _effectiveProxyDnsDescription(context, details),
         ),
-        value: '${details.dnsHosts.length}',
-      ),
-      if (details.dnsHosts.isNotEmpty) ...[
-        const SizedBox(height: 8),
-        SelectableText(
-          details.dnsHosts.entries
-              .map((item) => '${item.key} → ${item.value}')
-              .join('\n'),
-          style: const TextStyle(
-            fontFamily: 'Consolas',
-            fontSize: 11.5,
-            color: Color(0xff232527),
+        const SizedBox(height: 10),
+        AnimatedContainer(
+          duration: disableAnimations
+              ? Duration.zero
+              : const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+          decoration: BoxDecoration(
+            color: details.useDoH
+                ? const Color(0x1414967b)
+                : const Color(0x0a17181a),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: details.useDoH
+                  ? const Color(0x4d14967b)
+                  : const Color(0x1417181a),
+            ),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      tr(
+                        context,
+                        'Использовать DoH (HTTPS)',
+                        'Use DoH (HTTPS)',
+                      ),
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xff17181a),
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      tr(
+                        context,
+                        'По умолчанию используется DNS из .conf по UDP/TCP 53 внутри туннеля. Включайте DoH только если сервер не использует собственный DNS-роутинг.',
+                        'Uses .conf DNS over UDP/TCP 53 inside the tunnel by default. Enable DoH only if your server does not rely on server-side DNS routing.',
+                      ),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 14),
+              Switch(
+                key: const ValueKey('dns-use-doh-switch'),
+                value: details.useDoH,
+                onChanged: disabled ? null : onSetUseDoH,
+                activeThumbColor: Colors.white,
+                activeTrackColor: const Color(0xff14967b),
+                inactiveThumbColor: Colors.white,
+                inactiveTrackColor: const Color(0xffcfc8bc),
+                trackOutlineColor: WidgetStateProperty.resolveWith(
+                  (states) => states.contains(WidgetState.selected)
+                      ? Colors.transparent
+                      : const Color(0xffb5aea2),
+                ),
+              ),
+            ],
           ),
         ),
+        const SizedBox(height: 10),
+        _InfoLine(
+          label: tr(
+            context,
+            'Статические домены (DNS hosts)',
+            'Static domains (DNS hosts)',
+          ),
+          value: '${details.dnsHosts.length}',
+        ),
+        if (details.dnsHosts.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          SelectableText(
+            details.dnsHosts.entries
+                .map((item) => '${item.key} → ${item.value}')
+                .join('\n'),
+            style: const TextStyle(
+              fontFamily: 'Consolas',
+              fontSize: 11.5,
+              color: Color(0xff232527),
+            ),
+          ),
+        ],
       ],
-    ],
-  );
+    );
+  }
 }
 
 class _RuleDetails extends StatelessWidget {
@@ -3661,6 +3769,90 @@ String _dnsDescription(String type, String value, String domain, String ip) => [
   domain,
   ip,
 ].where((item) => item.trim().isNotEmpty).toSet().join(' · ');
+
+String _firstNonEmpty(List<String> values) {
+  for (final value in values) {
+    final trimmed = value.trim();
+    if (trimmed.isNotEmpty) return trimmed;
+  }
+  return '—';
+}
+
+List<String> _cleanConfigDns(List<String> servers) => servers
+    .map((item) => item.trim())
+    .where((item) => item.isNotEmpty)
+    .toList(growable: false);
+
+String _effectiveDirectDnsShort(RoutingDetails details) {
+  if (details.useDoH) {
+    return _formatDnsShort(
+      details.domesticDNSType,
+      details.domesticDNS,
+      details.domesticDNSDomain,
+    );
+  }
+  final target = _firstNonEmpty([details.domesticDNSIP, details.domesticDNS]);
+  return 'UDP · $target';
+}
+
+String _effectiveProxyDnsShort(RoutingDetails details) {
+  if (details.useDoH) {
+    return _formatDnsShort(
+      details.remoteDNSType,
+      details.remoteDNS,
+      details.remoteDNSDomain,
+    );
+  }
+  final configDns = _cleanConfigDns(details.configDNS);
+  if (configDns.isNotEmpty) {
+    return 'UDP · ${configDns.join(', ')} (.conf)';
+  }
+  final target = _firstNonEmpty([details.remoteDNSIP, details.remoteDNS]);
+  return 'UDP · $target';
+}
+
+String _effectiveDnsSubtitle(RoutingDetails details) {
+  final proxy = _effectiveProxyDnsShort(details);
+  if (details.fullTunnel) {
+    return 'Proxy: $proxy · TUN';
+  }
+  final direct = _effectiveDirectDnsShort(details);
+  return 'Direct: $direct   /   Proxy: $proxy';
+}
+
+String _effectiveDirectDnsDescription(RoutingDetails details) {
+  if (details.useDoH) {
+    return _dnsDescription(
+      details.domesticDNSType,
+      details.domesticDNS,
+      details.domesticDNSDomain,
+      details.domesticDNSIP,
+    );
+  }
+  final target = _firstNonEmpty([details.domesticDNSIP, details.domesticDNS]);
+  return 'UDP · $target';
+}
+
+String _effectiveProxyDnsDescription(
+  BuildContext context,
+  RoutingDetails details,
+) {
+  if (details.useDoH) {
+    return _dnsDescription(
+      details.remoteDNSType,
+      details.remoteDNS,
+      details.remoteDNSDomain,
+      details.remoteDNSIP,
+    );
+  }
+  final configDns = _cleanConfigDns(details.configDNS);
+  if (configDns.isNotEmpty) {
+    final sourceLabel = tr(context, 'из .conf', 'from .conf');
+    return 'UDP/TCP 53 · ${configDns.join(', ')} ($sourceLabel)';
+  }
+  final target = _firstNonEmpty([details.remoteDNSIP, details.remoteDNS]);
+  return 'UDP/TCP 53 · $target';
+}
 
 String _formatRouteOrder(BuildContext context, String raw) {
   final trimmed = raw.trim();

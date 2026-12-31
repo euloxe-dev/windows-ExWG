@@ -136,6 +136,58 @@ func TestRoutingSettingsPersistsFullTunnelAndDefaultsFalse(t *testing.T) {
 	}
 }
 
+func TestRoutingSettingsUseDoHDefaultsFalseAndPersistsRoundTrip(t *testing.T) {
+	store := &Store{directory: t.TempDir()}
+
+	// Existing DPAPI record without useDoH field must default to UseDoH=false.
+	legacyPlain := []byte(`{"source":"https://routing.help/","overrides":"direct domain:ru","fullTunnel":true}`)
+	legacyProtected, err := protect(legacyPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store.directory, routingSettingsFile), legacyProtected, 0600); err != nil {
+		t.Fatal(err)
+	}
+	loadedLegacy, exists, err := store.LoadRoutingSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exists || loadedLegacy.UseDoH || !loadedLegacy.FullTunnel {
+		t.Fatalf("legacy load = %#v exists=%t, want UseDoH=false FullTunnel=true", loadedLegacy, exists)
+	}
+
+	// Saving UseDoH=true must persist cleanly across Save/Load.
+	wanted := RoutingSettings{
+		Source:     "https://routing.help/",
+		Overrides:  "direct domain:ru",
+		FullTunnel: false,
+		UseDoH:     true,
+	}
+	if err := store.SaveRoutingSettings(wanted); err != nil {
+		t.Fatal(err)
+	}
+	actual, exists, err := store.LoadRoutingSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exists || actual != wanted {
+		t.Fatalf("settings=%#v exists=%t, want %#v", actual, exists, wanted)
+	}
+
+	// Saving UseDoH=false reverts cleanly.
+	wanted.UseDoH = false
+	if err := store.SaveRoutingSettings(wanted); err != nil {
+		t.Fatal(err)
+	}
+	actual, exists, err = store.LoadRoutingSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exists || actual.UseDoH {
+		t.Fatalf("settings=%#v exists=%t, want UseDoH=false", actual, exists)
+	}
+}
+
 func TestStoreSaveLoadDelete(t *testing.T) {
 	store := &Store{directory: t.TempDir()}
 	profile := Profile{

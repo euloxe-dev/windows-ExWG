@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Version string
@@ -302,4 +303,122 @@ func (cfg *Config) ForSplitRouting() (string, error) {
 		return "", errors.New("в секции [Peer] не найден AllowedIPs")
 	}
 	return strings.Join(filtered, "\r\n") + "\r\n", nil
+}
+
+// DNSServers parses valid IP addresses from [Interface] DNS, ignoring non-IP
+// search domains, unmapping IPv4-in-IPv6 literals, and deduplicating in order.
+func (cfg *Config) DNSServers() []netip.Addr {
+	if cfg == nil {
+		return nil
+	}
+	field, ok := cfg.Interface.Fields["dns"]
+	if !ok {
+		return nil
+	}
+	var result []netip.Addr
+	seen := make(map[netip.Addr]bool)
+	for _, part := range strings.Split(field.Value, ",") {
+		addr, err := netip.ParseAddr(strings.TrimSpace(part))
+		if err != nil {
+			continue
+		}
+		addr = addr.Unmap()
+		if !seen[addr] {
+			seen[addr] = true
+			result = append(result, addr)
+		}
+	}
+	return result
+}
+
+// HasIPv6Address reports whether [Interface] Address includes at least one
+// global or ULA IPv6 address.
+func (cfg *Config) HasIPv6Address() bool {
+	if cfg == nil {
+		return false
+	}
+	field, ok := cfg.Interface.Fields["address"]
+	if !ok {
+		return false
+	}
+	for _, part := range strings.Split(field.Value, ",") {
+		raw := strings.TrimSpace(part)
+		var addr netip.Addr
+		if prefix, err := netip.ParsePrefix(raw); err == nil {
+			addr = prefix.Addr().Unmap()
+		} else if parsed, err := netip.ParseAddr(raw); err == nil {
+			addr = parsed.Unmap()
+		} else {
+			continue
+		}
+		if addr.Is6() && !addr.IsLinkLocalUnicast() && !addr.IsLoopback() && !addr.IsMulticast() && !addr.IsUnspecified() {
+			return true
+		}
+	}
+	return false
+}
+
+// TunnelIPv4 returns the first IPv4 address configured on [Interface] Address.
+func (cfg *Config) TunnelIPv4() netip.Addr {
+	if cfg == nil {
+		return netip.Addr{}
+	}
+	field, ok := cfg.Interface.Fields["address"]
+	if !ok {
+		return netip.Addr{}
+	}
+	for _, part := range strings.Split(field.Value, ",") {
+		raw := strings.TrimSpace(part)
+		var addr netip.Addr
+		if prefix, err := netip.ParsePrefix(raw); err == nil {
+			addr = prefix.Addr().Unmap()
+		} else if parsed, err := netip.ParseAddr(raw); err == nil {
+			addr = parsed.Unmap()
+		} else {
+			continue
+		}
+		if addr.Is4() {
+			return addr
+		}
+	}
+	return netip.Addr{}
+}
+
+// TunnelDNSServers returns the routable [Interface] DNS servers compatible
+// with the tunnel's address families. IPv4-only configurations filter out IPv6
+// DNS entries so bootstrap routing never fails with ErrDirectIPv6Unavailable.
+func (cfg *Config) TunnelDNSServers() []netip.Addr {
+	servers := cfg.DNSServers()
+	if len(servers) == 0 {
+		return nil
+	}
+	allowIPv6 := cfg.HasIPv6Address()
+	result := make([]netip.Addr, 0, len(servers))
+	for _, addr := range servers {
+		if addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() {
+			continue
+		}
+		if addr.Is6() && !allowIPv6 {
+			continue
+		}
+		result = append(result, addr)
+	}
+	return result
+}
+
+// PersistentKeepalive returns the first peer's PersistentKeepalive interval,
+// or 0 when absent or non-positive.
+func (cfg *Config) PersistentKeepalive() time.Duration {
+	if cfg == nil || len(cfg.Peers) == 0 {
+		return 0
+	}
+	field, ok := cfg.Peers[0].Fields["persistentkeepalive"]
+	if !ok {
+		return 0
+	}
+	seconds, err := strconv.Atoi(strings.TrimSpace(field.Value))
+	if err != nil || seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
 }

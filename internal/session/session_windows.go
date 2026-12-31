@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,9 +34,14 @@ type Session struct {
 	routingOverrides string
 	routingProfile   *routing.Profile
 	parsedOverrides  routing.Overrides
+	configDNS        []netip.Addr
+	tunnelIPv4       netip.Addr
+	keepalive        time.Duration
 	routingFallback  atomic.Bool
 	fullTunnel       atomic.Bool
+	useDoH           atomic.Bool
 
+	sessionCtx    context.Context
 	refreshCancel context.CancelFunc
 	refreshDone   chan struct{}
 	closeOnce     sync.Once
@@ -94,8 +101,36 @@ const (
 	routingNormalRefreshInterval = time.Hour
 )
 
-func Start(ctx context.Context, configText, routingInput, routingProfileID, routingOverrides string, fullTunnel bool) (started *Session, startErr error) {
-	debuglog.Event("session.Start", "profileID=%s routingInputBytes=%d overrideBytes=%d fullTunnel=%t", routingProfileID, len(routingInput), len(routingOverrides), fullTunnel)
+func (session *Session) Context() context.Context {
+	if session == nil || session.sessionCtx == nil {
+		return context.Background()
+	}
+	return session.sessionCtx
+}
+
+func (session *Session) TunnelIPv4() netip.Addr {
+	if session == nil {
+		return netip.Addr{}
+	}
+	return session.tunnelIPv4
+}
+
+func (session *Session) PersistentKeepalive() time.Duration {
+	if session == nil {
+		return 0
+	}
+	return session.keepalive
+}
+
+func (session *Session) UseDoH() bool {
+	if session == nil {
+		return false
+	}
+	return session.useDoH.Load()
+}
+
+func Start(ctx context.Context, configText, routingInput, routingProfileID, routingOverrides string, fullTunnel, useDoH bool) (started *Session, startErr error) {
+	debuglog.Event("session.Start", "profileID=%s routingInputBytes=%d overrideBytes=%d fullTunnel=%t useDoH=%t", routingProfileID, len(routingInput), len(routingOverrides), fullTunnel, useDoH)
 	defer func() { debuglog.Error("session.Start", startErr) }()
 	config, err := awg.Parse(configText)
 	if err != nil {
@@ -105,7 +140,10 @@ func Start(ctx context.Context, configText, routingInput, routingProfileID, rout
 	if err != nil {
 		return nil, err
 	}
-	debuglog.Event("AWG.config", "generation=%s peers=%d config validated; split configuration prepared", config.Version, len(config.Peers))
+	configDNS := config.TunnelDNSServers()
+	tunnelIPv4 := config.TunnelIPv4()
+	keepalive := config.PersistentKeepalive()
+	debuglog.Event("AWG.config", "generation=%s peers=%d configDNS=%v tunnelIPv4=%s keepalive=%s useDoH=%t config validated; split configuration prepared", config.Version, len(config.Peers), configDNS, tunnelIPv4, keepalive, useDoH)
 
 	loader := routing.NewLoader()
 	cache, err := routing.NewCache(routingProfileID)
@@ -118,11 +156,11 @@ func Start(ctx context.Context, configText, routingInput, routingProfileID, rout
 	// fail-closed as full proxy with the local rules that do not require
 	// GeoSite/GeoIP data. The background refresh below retries through the
 	// established tunnel and hot-applies the complete bundle when reachable.
-	profile, matcher, overrides, bundleUpdatedAt, fallback, err := loadSessionRouting(cache, routingInput, routingOverrides, fullTunnel)
+	profile, matcher, overrides, bundleUpdatedAt, fallback, err := loadSessionRouting(cache, routingInput, routingOverrides, configDNS, fullTunnel, useDoH)
 	if err != nil {
 		return nil, err
 	}
-	debuglog.Event("routing.compiled", "profile=%+v cacheTime=%s overrideBytes=%d fallback=%t fullTunnel=%t", profile, bundleUpdatedAt, len(routingOverrides), fallback, fullTunnel)
+	debuglog.Event("routing.compiled", "profile=%+v cacheTime=%s overrideBytes=%d fallback=%t fullTunnel=%t useDoH=%t configDNS=%v", profile, bundleUpdatedAt, len(routingOverrides), fallback, fullTunnel, useDoH, configDNS)
 
 	if err := tunnel.StopCompetingVPNs(ctx); err != nil {
 		return nil, err
@@ -130,16 +168,24 @@ func Start(ctx context.Context, configText, routingInput, routingProfileID, rout
 	if _, err := tunnel.InstallAndStart(ctx, preparedConfig); err != nil {
 		return nil, err
 	}
+	refreshContext, refreshCancel := context.WithCancel(context.Background())
 	session := &Session{
 		routingID:        routingProfileID,
 		routingSource:    routingInput,
 		routingOverrides: routingOverrides,
 		routingProfile:   profile,
 		parsedOverrides:  overrides,
+		configDNS:        append([]netip.Addr(nil), configDNS...),
+		tunnelIPv4:       tunnelIPv4,
+		keepalive:        keepalive,
+		sessionCtx:       refreshContext,
+		refreshCancel:    refreshCancel,
 	}
 	session.routingFallback.Store(fallback)
 	session.fullTunnel.Store(fullTunnel)
+	session.useDoH.Store(useDoH)
 	fail := func(cause error) (*Session, error) {
+		refreshCancel()
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		debuglog.Error("session.start.rollback", tunnel.Stop(cleanupCtx))
@@ -197,8 +243,6 @@ func Start(ctx context.Context, configText, routingInput, routingProfileID, rout
 		debuglog.Error("session.rollback", session.Close())
 		return nil, fmt.Errorf("не удалось очистить DNS-кэш Windows: %w", err)
 	}
-	refreshContext, refreshCancel := context.WithCancel(context.Background())
-	session.refreshCancel = refreshCancel
 	session.refreshDone = make(chan struct{})
 	go session.dnsRouter.Warmup(refreshContext)
 	go session.refreshRouting(refreshContext, loader, cache, routingInput, bundleUpdatedAt, fallback)
@@ -206,21 +250,23 @@ func Start(ctx context.Context, configText, routingInput, routingProfileID, rout
 	return session, nil
 }
 
-// ReloadRouting applies an already validated cache generation or routing mode
-// switch (Split <-> Full Tunnel) to the active DNS/router state without
-// restarting AWG. On mode switches, the DNS router switches before purging
-// managed host routes (preventing race re-insertion of Direct routes), WFP
-// leak protection is updated atomically, and stale physical-NIC public TCP
-// sockets are reset when entering Full Tunnel.
-func (session *Session) ReloadRouting(ctx context.Context, routingOverrides string, fullTunnel bool) error {
+// ReloadRouting applies an already validated cache generation, DNS transport
+// switch (plain UDP/TCP 53 <-> DoH), or routing mode switch (Split <-> Full
+// Tunnel) to the active DNS/router state without restarting AWG. On mode
+// switches, the DNS router switches before purging managed host routes
+// (preventing race re-insertion of Direct routes), WFP leak protection is
+// updated atomically, and stale physical-NIC public TCP sockets are reset when
+// entering Full Tunnel.
+func (session *Session) ReloadRouting(ctx context.Context, routingOverrides string, fullTunnel, useDoH bool) error {
 	session.routingMu.Lock()
 	defer session.routingMu.Unlock()
 	modeChanged := session.fullTunnel.Load() != fullTunnel
+	dohChanged := session.useDoH.Load() != useDoH
 	cache, err := routing.NewCache(session.routingID)
 	if err != nil {
 		return err
 	}
-	profile, matcher, overrides, updatedAt, fallback, err := loadSessionRouting(cache, session.routingSource, routingOverrides, fullTunnel)
+	profile, matcher, overrides, updatedAt, fallback, err := loadSessionRouting(cache, session.routingSource, routingOverrides, session.configDNS, fullTunnel, useDoH)
 	if err != nil {
 		return err
 	}
@@ -231,10 +277,7 @@ func (session *Session) ReloadRouting(ctx context.Context, routingOverrides stri
 	}
 	if session.routes != nil {
 		for _, action := range actions {
-			if len(addresses[action]) == 0 {
-				continue
-			}
-			if err := session.routes.Apply(ctx, action, addresses[action], time.Hour); err != nil {
+			if err := applyBootstrapRoutes(ctx, session.routes, action, addresses[action]); err != nil {
 				return err
 			}
 		}
@@ -243,6 +286,9 @@ func (session *Session) ReloadRouting(ctx context.Context, routingOverrides stri
 	previousMatcher := session.dnsRouter.MatcherSnapshot()
 	previousOverrides := session.parsedOverrides
 	session.dnsRouter.Update(profile, matcher, overrides)
+	if dohChanged {
+		session.dnsRouter.ResetTransports()
+	}
 	if session.routes != nil {
 		if modeChanged {
 			if err := session.routes.PurgeRoutes(ctx, addresses); err != nil {
@@ -261,12 +307,13 @@ func (session *Session) ReloadRouting(ctx context.Context, routingOverrides stri
 	session.routingProfile = profile
 	session.parsedOverrides = overrides
 	session.fullTunnel.Store(fullTunnel)
+	session.useDoH.Store(useDoH)
 	session.routingFallback.Store(fallback)
 	if err := windowsroutes.FlushDNSCache(); err != nil {
 		return err
 	}
-	go session.dnsRouter.Warmup(context.Background())
-	debuglog.Event("routing.hotUpdate", "manual cacheTime=%s fallback=%t fullTunnel=%t modeChanged=%t", updatedAt, fallback, fullTunnel, modeChanged)
+	go session.dnsRouter.Warmup(session.Context())
+	debuglog.Event("routing.hotUpdate", "manual cacheTime=%s fallback=%t fullTunnel=%t useDoH=%t modeChanged=%t dohChanged=%t", updatedAt, fallback, fullTunnel, useDoH, modeChanged, dohChanged)
 	return nil
 }
 
@@ -325,6 +372,39 @@ func dnsBootstrapActions(fullTunnel bool) []routing.Action {
 	return []routing.Action{routing.ActionDirect, routing.ActionProxy}
 }
 
+func applyBootstrapRoutes(ctx context.Context, routes routing.RouteApplier, action routing.Action, addresses []netip.Addr) error {
+	if routes == nil || len(addresses) == 0 {
+		return nil
+	}
+	var ipv4, ipv6 []netip.Addr
+	for _, addr := range addresses {
+		addr = addr.Unmap()
+		if !addr.IsValid() {
+			continue
+		}
+		if addr.Is4() {
+			ipv4 = append(ipv4, addr)
+		} else {
+			ipv6 = append(ipv6, addr)
+		}
+	}
+	if len(ipv4) > 0 {
+		if err := routes.Apply(ctx, action, ipv4, time.Hour); err != nil {
+			return err
+		}
+	}
+	if len(ipv6) > 0 {
+		if err := routes.Apply(ctx, action, ipv6, time.Hour); err != nil {
+			if errors.Is(err, routing.ErrDirectIPv6Unavailable) && len(ipv4) > 0 {
+				debuglog.Event("routing.bootstrap.skipIPv6", "action=%s addresses=%v reason=%v", action, ipv6, err)
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+
 func (session *Session) applyDNSRoutes(ctx context.Context, profile *routing.Profile, overrides routing.Overrides, fullTunnel bool) error {
 	actions := dnsBootstrapActions(fullTunnel)
 	addresses, err := routing.DNSBootstrapAddressesForActions(profile, overrides, actions...)
@@ -335,10 +415,7 @@ func (session *Session) applyDNSRoutes(ctx context.Context, profile *routing.Pro
 		return nil
 	}
 	for _, action := range actions {
-		if len(addresses[action]) == 0 {
-			continue
-		}
-		if err := session.routes.Apply(ctx, action, addresses[action], time.Hour); err != nil {
+		if err := applyBootstrapRoutes(ctx, session.routes, action, addresses[action]); err != nil {
 			return err
 		}
 	}
@@ -355,10 +432,7 @@ func (session *Session) reconcileDNSRoutes(ctx context.Context, profile *routing
 		return nil
 	}
 	for _, action := range actions {
-		if len(addresses[action]) == 0 {
-			continue
-		}
-		if err := session.routes.Apply(ctx, action, addresses[action], time.Hour); err != nil {
+		if err := applyBootstrapRoutes(ctx, session.routes, action, addresses[action]); err != nil {
 			return err
 		}
 	}
@@ -402,7 +476,9 @@ func (session *Session) refreshRouting(ctx context.Context, loader *routing.Load
 			bundle, bundleUpdatedAt, err := cache.LoadOrRefresh(operationContext, loader, routingInput, routing.CacheMaxAge)
 			session.routingMu.Lock()
 			isFullTunnel := session.fullTunnel.Load()
+			isUseDoH := session.useDoH.Load()
 			activeOverridesText := session.routingOverrides
+			configDNS := session.configDNS
 			var updatedProfile *routing.Profile
 			var updatedMatcher *routing.Matcher
 			var updatedOverrides routing.Overrides
@@ -414,16 +490,22 @@ func (session *Session) refreshRouting(ctx context.Context, loader *routing.Load
 					}
 					updatedOverrides, err = routing.FullTunnelOverrides(activeOverridesText)
 					if err == nil {
-						candidate := routing.FullTunnelProfile(baseProfile)
-						if session.routingProfile == nil || !remoteDNSEqual(session.routingProfile, candidate) {
+						candidate, adjustedOverrides := routing.ApplyDNSMode(routing.FullTunnelProfile(baseProfile), updatedOverrides, configDNS, true, isUseDoH)
+						if session.routingProfile == nil || !remoteDNSEqual(session.routingProfile, candidate) || !dnsOverridesEqual(session.parsedOverrides, adjustedOverrides) {
 							updatedProfile = candidate
 							updatedMatcher = routing.NewFullTunnelMatcher()
+							updatedOverrides = adjustedOverrides
 						} else {
 							updatedAt = bundleUpdatedAt
 						}
 					}
 				} else {
-					updatedProfile, updatedMatcher, updatedOverrides, err = compileRouting(bundle, activeOverridesText)
+					var compiledProfile *routing.Profile
+					var compiledOverrides routing.Overrides
+					compiledProfile, updatedMatcher, compiledOverrides, err = compileRouting(bundle, activeOverridesText)
+					if err == nil {
+						updatedProfile, updatedOverrides = routing.ApplyDNSMode(compiledProfile, compiledOverrides, configDNS, false, isUseDoH)
+					}
 				}
 			}
 			if err == nil && updatedProfile != nil {
@@ -462,7 +544,19 @@ func remoteDNSEqual(a, b *routing.Profile) bool {
 		a.RemoteDNSIP == b.RemoteDNSIP
 }
 
-func loadSessionRouting(cache *routing.Cache, source, routingOverrides string, fullTunnel bool) (*routing.Profile, *routing.Matcher, routing.Overrides, time.Time, bool, error) {
+func dnsOverridesEqual(a, b routing.Overrides) bool {
+	if len(a.DNS) != len(b.DNS) {
+		return false
+	}
+	for k, va := range a.DNS {
+		if !slices.Equal(va, b.DNS[k]) {
+			return false
+		}
+	}
+	return true
+}
+
+func loadSessionRouting(cache *routing.Cache, source, routingOverrides string, configDNS []netip.Addr, fullTunnel, useDoH bool) (*routing.Profile, *routing.Matcher, routing.Overrides, time.Time, bool, error) {
 	if fullTunnel {
 		overrides, err := routing.FullTunnelOverrides(routingOverrides)
 		if err != nil {
@@ -474,17 +568,19 @@ func loadSessionRouting(cache *routing.Cache, source, routingOverrides string, f
 				baseProfile = bundle.Profile
 			}
 		}
-		return routing.FullTunnelProfile(baseProfile), routing.NewFullTunnelMatcher(), overrides, time.Time{}, false, nil
+		profile, adjustedOverrides := routing.ApplyDNSMode(routing.FullTunnelProfile(baseProfile), overrides, configDNS, true, useDoH)
+		return profile, routing.NewFullTunnelMatcher(), adjustedOverrides, time.Time{}, false, nil
 	}
-	return loadRoutingOrFallback(cache, source, routingOverrides)
+	return loadRoutingOrFallback(cache, source, routingOverrides, configDNS, useDoH)
 }
 
-func loadRoutingOrFallback(cache *routing.Cache, source, routingOverrides string) (*routing.Profile, *routing.Matcher, routing.Overrides, time.Time, bool, error) {
+func loadRoutingOrFallback(cache *routing.Cache, source, routingOverrides string, configDNS []netip.Addr, useDoH bool) (*routing.Profile, *routing.Matcher, routing.Overrides, time.Time, bool, error) {
 	bundle, updatedAt, unavailableErr := cache.Load(source)
 	if unavailableErr == nil {
 		profile, matcher, overrides, err := compileRouting(bundle, routingOverrides)
 		if err == nil {
-			return profile, matcher, overrides, updatedAt, false, nil
+			adjustedProfile, adjustedOverrides := routing.ApplyDNSMode(profile, overrides, configDNS, false, useDoH)
+			return adjustedProfile, matcher, adjustedOverrides, updatedAt, false, nil
 		}
 		unavailableErr = err
 	}
@@ -496,9 +592,10 @@ func loadRoutingOrFallback(cache *routing.Cache, source, routingOverrides string
 			err,
 		)
 	}
+	adjustedProfile, adjustedOverrides := routing.ApplyDNSMode(profile, overrides, configDNS, false, useDoH)
 	debuglog.Error("routing.fallback.reason", unavailableErr)
 	debuglog.Event("routing.fallback", "full proxy with local rules; skippedGeoRules=%d", skippedGeo)
-	return profile, matcher, overrides, time.Time{}, true, nil
+	return adjustedProfile, matcher, adjustedOverrides, time.Time{}, true, nil
 }
 
 func compileFallbackRouting(input string) (*routing.Profile, *routing.Matcher, routing.Overrides, int, error) {
@@ -526,8 +623,8 @@ func compileFallbackRouting(input string) (*routing.Profile, *routing.Matcher, r
 	profile := &routing.Profile{
 		Name: "Local fallback", GlobalProxy: routing.BoolValue(true),
 		RouteOrder: "block-proxy-direct", DomainStrategy: "IPIfNonMatch",
-		RemoteDNSType: "doh", RemoteDNSDomain: "dns.google", RemoteDNSIP: "8.8.8.8",
-		DomesticDNSType: "doh", DomesticDNSDomain: "cloudflare-dns.com", DomesticDNSIP: "1.1.1.1",
+		RemoteDNSType: "udp", RemoteDNSIP: "8.8.8.8",
+		DomesticDNSType: "udp", DomesticDNSIP: "77.88.8.8",
 		DNSHosts: make(map[string]string),
 	}
 	if err := profile.Validate(); err != nil {

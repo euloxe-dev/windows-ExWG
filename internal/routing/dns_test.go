@@ -487,20 +487,31 @@ func TestDNSBootstrapAddressesForActions(t *testing.T) {
 	if len(proxyOnly[ActionDirect]) != 0 {
 		t.Fatalf("expected no Direct bootstrap addresses, got %v", proxyOnly[ActionDirect])
 	}
-	if len(proxyOnly[ActionProxy]) != 2 || proxyOnly[ActionProxy][0].String() != "8.8.8.8" || proxyOnly[ActionProxy][1].String() != "1.1.1.1" {
-		t.Fatalf("expected [8.8.8.8, 1.1.1.1] for ActionProxy, got %v", proxyOnly[ActionProxy])
+	if len(proxyOnly[ActionProxy]) != 1 || proxyOnly[ActionProxy][0].String() != "8.8.8.8" {
+		t.Fatalf("expected [8.8.8.8] for ActionProxy without DoH injection, got %v", proxyOnly[ActionProxy])
+	}
+
+	// ApplyDNSMode with useDoH=true adds secondary DoH fallback in Full Tunnel.
+	dohProfile, dohOverrides := ApplyDNSMode(profile, overrides, nil, true, true)
+	dohProxy, err := DNSBootstrapAddressesForActions(dohProfile, dohOverrides, ActionProxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dohProxy[ActionProxy]) != 2 || dohProxy[ActionProxy][0].String() != "8.8.8.8" || dohProxy[ActionProxy][1].String() != "1.1.1.1" {
+		t.Fatalf("expected [8.8.8.8, 1.1.1.1] for Full Tunnel useDoH=true, got %v", dohProxy[ActionProxy])
 	}
 
 	cfOverrides, err := FullTunnelOverrides("dns-proxy https://cloudflare-dns.com/dns-query 1.1.1.1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfOnly, err := DNSBootstrapAddressesForActions(profile, cfOverrides, ActionProxy)
+	cfProfile, cfAdjusted := ApplyDNSMode(profile, cfOverrides, nil, true, true)
+	cfOnly, err := DNSBootstrapAddressesForActions(cfProfile, cfAdjusted, ActionProxy)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfOnly[ActionProxy]) != 1 || cfOnly[ActionProxy][0].String() != "1.1.1.1" {
-		t.Fatalf("expected [1.1.1.1] when primary is Cloudflare, got %v", cfOnly[ActionProxy])
+	if len(cfOnly[ActionProxy]) != 2 || cfOnly[ActionProxy][0].String() != "1.1.1.1" || cfOnly[ActionProxy][1].String() != "8.8.8.8" {
+		t.Fatalf("expected [1.1.1.1, 8.8.8.8] when primary is Cloudflare with useDoH=true, got %v", cfOnly[ActionProxy])
 	}
 
 	customFallback, err := FullTunnelOverrides("dns-proxy https://dns.quad9.net/dns-query 9.9.9.9\ndns-proxy-fallback https://dns.adguard-dns.com/dns-query 94.140.14.14")
@@ -513,6 +524,97 @@ func TestDNSBootstrapAddressesForActions(t *testing.T) {
 	}
 	if len(customRoutes[ActionProxy]) != 2 || customRoutes[ActionProxy][0].String() != "9.9.9.9" || customRoutes[ActionProxy][1].String() != "94.140.14.14" {
 		t.Fatalf("expected [9.9.9.9, 94.140.14.14], got %v", customRoutes[ActionProxy])
+	}
+}
+
+func TestIPv6LiteralUDPDNSEndpointsParseCleanly(t *testing.T) {
+	ep, err := parseDNSEndpoint("2606:4700:4700::1111")
+	if err != nil {
+		t.Fatalf("parseDNSEndpoint IPv6 literal failed: %v", err)
+	}
+	if ep.URL != "udp://[2606:4700:4700::1111]" || ep.Bootstrap != "2606:4700:4700::1111" {
+		t.Fatalf("unexpected IPv6 endpoint: %+v", ep)
+	}
+
+	profile := &Profile{
+		Name:          "v6",
+		RemoteDNSType: "udp",
+		RemoteDNSIP:   "2606:4700:4700::1111",
+	}
+	overrides := Overrides{
+		DNS: map[string][]string{
+			"dns-proxy-fallback": {"udp://[2001:4860:4860::8888]"},
+		},
+	}
+	endpoints, err := dnsEndpoints(profile, overrides, ActionProxy)
+	if err != nil {
+		t.Fatalf("dnsEndpoints IPv6 failed: %v", err)
+	}
+	if len(endpoints) != 2 ||
+		endpoints[0].URL != "udp://[2606:4700:4700::1111]" || endpoints[0].Bootstrap != "2606:4700:4700::1111" ||
+		endpoints[1].URL != "udp://[2001:4860:4860::8888]" || endpoints[1].Bootstrap != "2001:4860:4860::8888" {
+		t.Fatalf("unexpected IPv6 endpoints: %+v", endpoints)
+	}
+}
+
+func TestDNSRouterTruncatedUDPFallsBackToTCP(t *testing.T) {
+	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := udpConn.LocalAddr().String()
+	tcpLn, err := net.Listen("tcp", addr)
+	if err != nil {
+		_ = udpConn.Close()
+		t.Skipf("could not bind matching TCP port %s: %v", addr, err)
+	}
+
+	var tcpHits atomic.Int32
+	udpServer := &dns.Server{
+		PacketConn: udpConn,
+		Handler: dns.HandlerFunc(func(writer dns.ResponseWriter, request *dns.Msg) {
+			resp := new(dns.Msg)
+			resp.SetReply(request)
+			resp.Truncated = true
+			_ = writer.WriteMsg(resp)
+		}),
+	}
+	tcpServer := &dns.Server{
+		Listener: tcpLn,
+		Handler: dns.HandlerFunc(func(writer dns.ResponseWriter, request *dns.Msg) {
+			tcpHits.Add(1)
+			resp := new(dns.Msg)
+			resp.SetReply(request)
+			resp.Answer = append(resp.Answer, &dns.A{
+				Hdr: dns.RR_Header{Name: request.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   net.ParseIP("203.0.113.55").To4(),
+			})
+			_ = writer.WriteMsg(resp)
+		}),
+	}
+	go func() { _ = udpServer.ActivateAndServe() }()
+	go func() { _ = tcpServer.ActivateAndServe() }()
+	t.Cleanup(func() {
+		_ = udpServer.Shutdown()
+		_ = tcpServer.Shutdown()
+	})
+
+	matcher, err := CompileMatcher(&Profile{Name: "test", GlobalProxy: true}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := &DNSRouter{
+		Profile: &Profile{Name: "test", RemoteDNSType: "udp", RemoteDNSIP: addr},
+		Matcher: matcher,
+	}
+	req := new(dns.Msg)
+	req.SetQuestion("large.example.", dns.TypeA)
+	resp, err := router.Resolve(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Resolve with truncated UDP -> TCP fallback failed: %v", err)
+	}
+	if tcpHits.Load() != 1 || len(resp.Answer) != 1 {
+		t.Fatalf("expected 1 TCP fallback hit and 1 answer, got tcpHits=%d answers=%v", tcpHits.Load(), resp.Answer)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -16,11 +17,12 @@ import (
 )
 
 type RuntimeStats struct {
-	Peers         int
-	RX            uint64
-	TX            uint64
-	LastHandshake time.Time
-	Raw           string
+	Peers               int
+	RX                  uint64
+	TX                  uint64
+	LastHandshake       time.Time
+	PersistentKeepalive time.Duration
+	Raw                 string
 }
 
 func ReadRuntimeStats(ctx context.Context) (RuntimeStats, error) {
@@ -47,12 +49,20 @@ func readRuntimeStats(ctx context.Context, logRaw bool) (RuntimeStats, error) {
 		return RuntimeStats{}, err
 	}
 
+	result, parseErr := parseRuntimeStats(connection)
+	if logRaw {
+		debuglog.Event("AWG.UAPI.get", "%s", result.Raw)
+	}
+	return result, parseErr
+}
+
+func parseRuntimeStats(reader io.Reader) (RuntimeStats, error) {
 	var result RuntimeStats
 	var handshakeSeconds int64
 	var handshakeNanoseconds int64
 	var protocolErr int64
 	var raw strings.Builder
-	scanner := bufio.NewScanner(connection)
+	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 4096), 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -88,14 +98,16 @@ func readRuntimeStats(ctx context.Context, logRaw bool) (RuntimeStats, error) {
 		case "last_handshake_time_nsec":
 			number, _ := strconv.ParseInt(value, 10, 64)
 			handshakeNanoseconds = number
+		case "persistent_keepalive_interval":
+			number, err := strconv.ParseInt(value, 10, 64)
+			if err == nil && number > 0 {
+				result.PersistentKeepalive = time.Duration(number) * time.Second
+			}
 		case "errno":
 			protocolErr, _ = strconv.ParseInt(value, 10, 64)
 		}
 	}
 	result.Raw = raw.String()
-	if logRaw {
-		debuglog.Event("AWG.UAPI.get", "%s", result.Raw)
-	}
 	if err := scanner.Err(); err != nil {
 		return result, err
 	}

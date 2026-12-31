@@ -658,15 +658,19 @@ func dnsEndpoints(profile *Profile, overrides Overrides, action Action) ([]dnsEn
 		server = strings.TrimSpace(dnsIP)
 	}
 	if !strings.Contains(server, "://") {
+		host := server
+		if ip, err := netip.ParseAddr(server); err == nil && ip.Is6() {
+			host = "[" + ip.String() + "]"
+		}
 		switch kind {
 		case "doh":
-			server = "https://" + server + "/dns-query"
+			server = "https://" + host + "/dns-query"
 		case "dot":
-			server = "tls://" + server
+			server = "tls://" + host
 		case "tcp":
-			server = "tcp://" + server
+			server = "tcp://" + host
 		default:
-			server = "udp://" + server
+			server = "udp://" + host
 		}
 	}
 	bootstrap := strings.TrimSpace(dnsIP)
@@ -710,7 +714,11 @@ func parseDNSEndpoint(value string) (dnsEndpoint, error) {
 		endpoint.Bootstrap = parts[1]
 	}
 	if !strings.Contains(endpoint.URL, "://") {
-		endpoint.URL = "udp://" + endpoint.URL
+		if ip, err := netip.ParseAddr(endpoint.URL); err == nil && ip.Is6() {
+			endpoint.URL = "udp://[" + ip.String() + "]"
+		} else {
+			endpoint.URL = "udp://" + endpoint.URL
+		}
 	}
 	parsed, err := url.Parse(endpoint.URL)
 	if err != nil || parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" {
@@ -727,7 +735,7 @@ func parseDNSEndpoint(value string) (dnsEndpoint, error) {
 	}
 	if endpoint.Bootstrap == "" {
 		if ip, err := netip.ParseAddr(parsed.Hostname()); err == nil {
-			endpoint.Bootstrap = ip.String()
+			endpoint.Bootstrap = ip.Unmap().String()
 		} else if known := defaultBootstrapIP(parsed.Hostname()); known != "" {
 			endpoint.Bootstrap = known
 		} else {

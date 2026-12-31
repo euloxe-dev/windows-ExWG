@@ -497,6 +497,128 @@ void main() {
     expect(RoutingDetails.fromJson(const {}).fullTunnel, isFalse);
   });
 
+  test('models parse useDoH and configDNS with safe defaults', () {
+    expect(const UiState.empty().useDoH, isFalse);
+    expect(const RoutingDetails.empty().useDoH, isFalse);
+    expect(const RoutingDetails.empty().configDNS, isEmpty);
+
+    final parsedState = UiState.fromJson(const {'useDoH': true});
+    expect(parsedState.useDoH, isTrue);
+    expect(parsedState.copyWith(useDoH: false).useDoH, isFalse);
+    expect(UiState.fromJson(const {}).useDoH, isFalse);
+
+    final parsedRouting = RoutingDetails.fromJson(const {
+      'useDoH': true,
+      'configDNS': ['10.66.64.1', '1.1.1.1'],
+    });
+    expect(parsedRouting.useDoH, isTrue);
+    expect(parsedRouting.configDNS, const ['10.66.64.1', '1.1.1.1']);
+
+    final defaultRouting = RoutingDetails.fromJson(const {});
+    expect(defaultRouting.useDoH, isFalse);
+    expect(defaultRouting.configDNS, isEmpty);
+  });
+
+  testWidgets(
+    'DNS section defaults to .conf UDP mode and toggles DoH cleanly in RU and EN',
+    (tester) async {
+      tester.view.physicalSize = const Size(1220, 760);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final backend = PreviewBackend(delay: Duration.zero);
+
+      await tester.pumpWidget(
+        ExWGApp(
+          backend: backend,
+          initialLanguage: AppLanguage.ru,
+          persistLanguage: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('sidebar')),
+          matching: find.text('Правила'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Default collapsed DNS subtitle reflects UDP (.conf), not DoH (HTTPS).
+      expect(
+        find.text(
+          'Direct: UDP · 77.88.8.8   /   Proxy: UDP · 1.1.1.1 (.conf)',
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('DoH (HTTPS)'), findsNothing);
+
+      // Expand DNS section and verify default UDP details and OFF switch.
+      final dnsTitle = find.text('DNS');
+      await tester.ensureVisible(dnsTitle);
+      await tester.tap(dnsTitle);
+      await tester.pumpAndSettle();
+
+      expect(find.text('UDP · 77.88.8.8'), findsOneWidget);
+      expect(find.text('UDP/TCP 53 · 1.1.1.1 (из .conf)'), findsOneWidget);
+      expect(find.text('Использовать DoH (HTTPS)'), findsOneWidget);
+      final dohSwitchFinder = find.byKey(const Key('dns-use-doh-switch'));
+      expect(dohSwitchFinder, findsOneWidget);
+      expect(tester.widget<Switch>(dohSwitchFinder).value, isFalse);
+
+      // Toggle DoH ON and verify backend call + DoH details + snackbar.
+      await tester.ensureVisible(dohSwitchFinder);
+      await tester.tap(dohSwitchFinder);
+      await tester.pumpAndSettle();
+
+      expect(backend.useDoHChanges, [true]);
+      expect(tester.widget<Switch>(dohSwitchFinder).value, isTrue);
+      expect(
+        find.text(
+          'Direct: DoH (HTTPS) · 77.88.8.8   /   Proxy: DoH (HTTPS) · 8.8.8.8',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.text('DoH (HTTPS) · 77.88.8.8 · common.dot.dns.yandex.net'),
+        findsOneWidget,
+      );
+      expect(find.text('DoH (HTTPS) · 8.8.8.8 · dns.google'), findsOneWidget);
+      expect(find.text('DoH включён'), findsOneWidget);
+
+      // Switch to EN and verify translated labels and description.
+      await tester.tap(find.text('EN'));
+      await tester.pumpAndSettle();
+      expect(find.text('Use DoH (HTTPS)'), findsOneWidget);
+      expect(find.text('Direct DNS (bypass VPN)'), findsOneWidget);
+      expect(find.text('Proxy DNS (via VPN)'), findsOneWidget);
+      expect(
+        find.text(
+          'Uses .conf DNS over UDP/TCP 53 inside the tunnel by default. Enable DoH only if your server does not rely on server-side DNS routing.',
+        ),
+        findsOneWidget,
+      );
+
+      // Toggle DoH OFF in EN and verify .conf UDP/TCP 53 copy and snackbar.
+      await tester.ensureVisible(dohSwitchFinder);
+      await tester.tap(dohSwitchFinder);
+      await tester.pumpAndSettle();
+
+      expect(backend.useDoHChanges, [true, false]);
+      expect(tester.widget<Switch>(dohSwitchFinder).value, isFalse);
+      expect(find.text('UDP/TCP 53 · 1.1.1.1 (from .conf)'), findsOneWidget);
+      expect(find.text('Using .conf DNS (UDP/TCP 53)'), findsOneWidget);
+
+      // Verify minimum window size has no layout overflow with DNS expanded.
+      tester.view.physicalSize = const Size(980, 640);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets('in-app update badge opens update dialog and installs update', (
     tester,
   ) async {
